@@ -642,61 +642,55 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
       return [...idxs];
     });
     for (const i of eduIdx) {
-      // School: smart short-prefix typing — type the shortest query that gets
-      // options to appear, then match against the full school regex. This avoids
-      // typing the whole name before the dropdown has even loaded.
+      // ── SCHOOL ────────────────────────────────────────────────────────────
+      // Strategy: 4 typed queries in fixed order (shortest/most unique first),
+      // each waits for the dropdown to load before checking for a match.
+      // "Surathkal" is the most unique token — if the board has NITK it will
+      // appear. If none of the 4 queries produce a match, DeepSeek sees the
+      // visible options and picks. If DeepSeek also fails → skip this whole
+      // application (mark needs_review_school_not_found) rather than filing a
+      // wrong credential.
       //
-      // Priority order (stops as soon as a matching option is selected):
-      //   1. "NITK"          — abbreviation known to most boards
-      //   2. "National"      — first word (3-6 chars usually enough to filter)
-      //   3. Full alias list  — each alias tried with short + full type queries
-      //
-      // The match is always verified against phraseRegex(profile.school) — the
-      // canonical full name — so a similarly-named school is never accepted.
-      const schoolInputs = profile.schoolAliases && profile.schoolAliases.length
-        ? profile.schoolAliases
-        : (profile.school ? [profile.school] : []);
-      if (schoolInputs.length && await page.locator(`input[id="school--${i}"]`).count()) {
-        const strictRe = phraseRegex(profile.school);  // must match the final committed value
-        // Build type queries from short → long for each alias.
-        // For each alias: [abbreviation if detectable, first word, first 2 words, full alias]
-        const buildQueries = (alias) => {
-          const tokens = alias.split(/[\s,.()\-]+/).filter(Boolean);
-          const abbrev = tokens.filter((t) => /^[A-Z]/.test(t)).map((t) => t[0]).join('');
-          const q = [...new Set([
-            abbrev.length >= 3 ? abbrev : null,         // e.g. "NITK"
-            tokens[0],                                   // e.g. "National"
-            tokens.slice(0, 2).join(' '),                // e.g. "National Institute"
-            tokens.slice(0, 3).join(' '),                // e.g. "National Institute of"
-            alias,                                       // full alias
-          ].filter(Boolean))];
-          return q;
-        };
-        // The match regex just needs to find the school anywhere in option text.
-        const looseRe = new RegExp(
-          schoolInputs.map((a) => escapeRe(a.split(/[\s,.()\-]+/).filter(Boolean).slice(0, 3).join(' '))).join('|'),
-          'i'
-        );
-        const matchRe = strictRe.source.length > 10 ? strictRe : looseRe;
+      // Query order:
+      //   1. "Surathkal"   — most distinctive word, cuts through long lists
+      //   2. "NITK"        — abbreviation most ATS boards recognise
+      //   3. "NITK Surathkal" — combined short form
+      //   4. "National Institute of Technology Karnataka" — full formal name
+      if (await page.locator(`input[id="school--${i}"]`).count()) {
+        // Match any option that contains Surathkal, NITK, or NIT Karnataka.
+        const schoolMatchRe = /surathkal|nitk|nit\s+karnataka|national institute of technology\s+karnataka/i;
+        const schoolQueries = ['Surathkal', 'NITK', 'NITK Surathkal', 'National Institute of Technology Karnataka'];
 
-        let r = null;
-        // First try with the short queries from each alias.
-        outerSchool: for (const alias of schoolInputs) {
-          for (const q of buildQueries(alias)) {
-            r = await robustPickSelect(page, `school--${i}`, matchRe, { type: q, timeout: 11000 });
-            if (r) break outerSchool;
+        let schoolPicked = null;
+        for (const q of schoolQueries) {
+          console.log(`SCHOOL_TRY: typing "${q}"…`);
+          schoolPicked = await robustPickSelect(page, `school--${i}`, schoolMatchRe, { type: q, timeout: 11000 });
+          if (schoolPicked) {
+            console.log(`SCHOOL_HIT: "${q}" → "${schoolPicked}"`);
+            break;
           }
         }
-        if (r) qa.push({ question: 'School', answer: r });
-        else {
-          // All deterministic retries exhausted — ask DeepSeek to pick from visible options.
-          const aiMatch = await aiPickSelect(page, `school--${i}`, 'School', profile, 'education/school');
-          if (aiMatch) {
-            console.log(`AI_DROPDOWN school resolved: "${aiMatch}"`);
-            qa.push({ question: 'School', answer: aiMatch });
-          } else {
-            result.warnings.push('edu_school_failed');
-          }
+
+        if (!schoolPicked) {
+          // Last resort: DeepSeek sees the visible options.
+          console.log('SCHOOL_AI: all 4 queries failed, asking DeepSeek…');
+          schoolPicked = await aiPickSelect(page, `school--${i}`, 'School', profile,
+            'education/school — candidate studied at National Institute of Technology Karnataka (NITK) Surathkal');
+          if (schoolPicked) console.log(`SCHOOL_AI_HIT: "${schoolPicked}"`);
+        }
+
+        if (schoolPicked) {
+          qa.push({ question: 'School', answer: schoolPicked });
+        } else {
+          // School field is required and no option matched — do not apply to
+          // this company; a wrong credential is worse than a skipped slot.
+          console.log('SCHOOL_SKIP: school not found in dropdown — marking Needs Review and aborting form');
+          result.status = 'needs_review';
+          result.submitClicked = false;
+          result.note = 'needs_review:school_not_found_in_dropdown';
+          result.gateReasons = ['edu_school_not_found'];
+          result.warnings.push('edu_school_failed');
+          return result;
         }
       }
       // Degree: fixed-option select — smart alias iteration.
