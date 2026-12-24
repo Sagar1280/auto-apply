@@ -21,6 +21,7 @@
 const path = require('path');
 const fs = require('fs');
 const { startDateFourWeeksOut } = require('./answers');
+const { resolveDropdown } = require('./deepseek');
 
 const SHOT_DIR = process.env.SHOT_DIR || path.join(__dirname, '..', '..', 'screenshots');
 
@@ -444,8 +445,31 @@ async function applyAshbyRole(page, role, policy, opts = {}) {
       // fail-safe: the role records failed+transient and a human reviews it,
       // instead of the form carrying a false claim.
       if (!target) {
-        const opts2 = group.map((o) => (o.optionLabel || o.value || '').slice(0, 40));
-        result.warnings.push('radio_skipped: "' + qLab.slice(0, 80) + '" wanted=' + want + ' options=' + JSON.stringify(opts2.slice(0, 5)));
+        const opts2 = group.map((o) => (o.optionLabel || o.value || '').slice(0, 60));
+        // AI fallback: ask DeepSeek to pick from the visible radio options.
+        // Skip demographic and consent fields — those must never be auto-picked.
+        let aiResolved = false;
+        if (!policy.isDemographic(qLab) && opts2.length > 0) {
+          try {
+            const { match, reason } = await resolveDropdown(qLab, opts2, profile, 'radio group');
+            if (match) {
+              const aiTarget = group.find((o) =>
+                (o.optionLabel || '').toLowerCase() === match.toLowerCase() ||
+                (o.value || '').toLowerCase() === match.toLowerCase()
+              );
+              if (aiTarget) {
+                console.log(`AI_RADIO: "${qLab.slice(0, 70)}" → "${match}" (${reason})`);
+                await checkOption(page, aiTarget, name);
+                aiResolved = true;
+              }
+            }
+          } catch (e) {
+            console.log(`AI_RADIO error for "${qLab.slice(0, 60)}": ${e.message}`);
+          }
+        }
+        if (!aiResolved) {
+          result.warnings.push('radio_skipped: "' + qLab.slice(0, 80) + '" wanted=' + want + ' options=' + JSON.stringify(opts2.slice(0, 5)));
+        }
         continue;
       }
       console.log('RADIO Q:', qLab.slice(0, 70), '->', want);

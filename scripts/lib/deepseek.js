@@ -75,8 +75,9 @@ async function evaluateJob(job) {
 Candidate profile (source of truth, never contradict): ${profileText}
 
 Rules:
-- score: 0-100 integer. Prefer >=70 for relevant junior (<1 yr exp) SDE/backend/fullstack/QA-automation/AI-automation roles.
-- reject: true only if the role requires substantially MORE experience (<1 yr candidate), a work authorization the candidate lacks, a mandatory skill the candidate plainly does not possess, or a location the candidate cannot work in.
+- score: 0-100 integer. Prefer >=60 for relevant junior SDE/backend/fullstack/QA-automation/AI-automation roles.
+- The candidate has 6 months of experience and is open to relevant roles requiring up to 2 years. Exclude senior, staff, lead and management roles.
+- reject: true if the role requires more than 2 years, has senior responsibilities, a work authorization the candidate lacks, a mandatory skill the candidate plainly does not possess, or a location the candidate cannot work in.
 - Never assume "remote" means open to India unless it explicitly says so.
 - Never claim visa/work-authorization status beyond what's in the profile.
 - reasons: short, factual array.
@@ -175,4 +176,107 @@ Rules:
   }
 }
 
-module.exports = { evaluateJob, answerQuestion, apiKey };
+/**
+ * Resolve a dropdown / react-select field that failed deterministic matching.
+ *
+ * @param {string}   fieldLabel  - The ATS question label (e.g. "School *")
+ * @param {string[]} options     - Visible option texts from the DOM
+ * @param {object}   profile     - Flat profile (toFlat() output)
+ * @param {string}   [hint]      - Extra context ("education", "degree", etc.)
+ *
+ * Returns { match: string|null, reason: string }
+ *   match — the EXACT option text from the options array to click, or null
+ *           when no option is a safe truthful pick.
+ *
+ * Safety:
+ *   - Only returns a string that exists verbatim in the provided options list.
+ *   - For demographic / legal / sponsorship fields, always returns null.
+ *   - If the API key is absent or the call fails, returns null (fail closed).
+ */
+async function resolveDropdown(fieldLabel, options, profile, hint = '') {
+  if (!Array.isArray(options) || options.length === 0) return { match: null, reason: 'no_options' };
+
+  const key = apiKey();
+  if (!key) return { match: null, reason: 'no_api_key' };
+
+  // Safety gate: never use LLM to pick demographic, legal, or consent options.
+  const UNSAFE_RE = /\bgender\b|transgender|sexual orientation|\brace\b|ethnic|hispanic|veteran|disabilit|diversity|pronoun|consent|gdpr|i agree|privacy|acknowledge/i;
+  if (UNSAFE_RE.test(fieldLabel || '')) {
+    return { match: null, reason: 'unsafe_field_skipped' };
+  }
+
+  // Build a minimal profile context (only fields relevant to form filling).
+  const ctx = {
+    name: profile.name,
+    school: profile.school,
+    degree: profile.degree,
+    discipline: profile.discipline,
+    country: profile.country,
+    city: profile.city,
+    yoe: profile.yoe,
+    currentEmployer: profile.currentEmployer,
+    currentTitle: profile.currentTitle,
+    visaStatus: profile.visaStatus,
+    workAuthorized: profile.workAuthorized,
+    needsSponsorship: profile.needsSponsorship,
+    willingToRelocate: profile.willingToRelocate,
+  };
+
+  const optionsText = options.map((o, i) => `${i + 1}. "${o}"`).join('\n');
+
+  const system = `You are a form-filling assistant. Your ONLY job is to pick the best matching option from a dropdown for a job application, based on the candidate profile.
+
+RULES:
+1. Return ONLY a JSON object: { "match": "<exact option text>", "reason": "<one sentence>" }
+2. The "match" value MUST be copied EXACTLY (verbatim) from the options list below — no paraphrasing.
+3. If NO option is a truthful, safe match, return { "match": null, "reason": "<why>" }.
+4. NEVER pick an option that asserts a false credential, false employment status, or immigration status not in the profile.
+5. For education fields: pick the option that best matches the candidate's actual school/degree/discipline.
+6. For work authorization: only pick an option that accurately reflects the profile (authorized in India, needs sponsorship internationally).
+7. Never guess demographics, race, gender, veteran status, or disability.`;
+
+  const user = `Field label: "${fieldLabel}"
+Hint: "${hint}"
+
+Candidate profile:
+${JSON.stringify(ctx, null, 2)}
+
+Available options:
+${optionsText}
+
+Pick the best truthful match, or null if none fits.`;
+
+  const result = await postJson({
+    model: MODEL,
+    temperature: 0,
+    response_format: { type: 'json_object' },
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ],
+  }, 20000);
+
+  if (!result.ok) return { match: null, reason: 'deepseek_failed:' + (result.error || '') };
+
+  let parsed;
+  try {
+    const content = result.data.choices?.[0]?.message?.content || '{}';
+    parsed = JSON.parse(content);
+  } catch (e) {
+    return { match: null, reason: 'unparseable:' + e.message };
+  }
+
+  // Safety: only return if the match is verbatim in the options array.
+  const match = parsed.match;
+  if (!match) return { match: null, reason: parsed.reason || 'no_match' };
+  const exact = options.find((o) => o === match);
+  if (!exact) {
+    // Try case-insensitive fallback.
+    const ci = options.find((o) => o.toLowerCase() === match.toLowerCase());
+    if (!ci) return { match: null, reason: 'match_not_in_options: ' + match };
+    return { match: ci, reason: parsed.reason || 'ci_match' };
+  }
+  return { match: exact, reason: parsed.reason || 'exact_match' };
+}
+
+module.exports = { evaluateJob, answerQuestion, resolveDropdown, apiKey };

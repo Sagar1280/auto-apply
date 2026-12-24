@@ -101,13 +101,17 @@ function buildPolicy(profile) {
     if (/first name/.test(lab)) return profile.firstName;
     if (/last name|surname|family name/.test(lab)) return profile.lastName;
     if (/preferred\s+(first\s+)?name/.test(lab)) return profile.preferredName;
-    if (/current location|place of residence|where.*located|city.*(state|located)|where (are you|do you (live|reside))|location/.test(lab)) return profile.locationFull;
+    if (/current location|place of residence|where.*located|city.*(state|located)|where (are you|do you (live|reside))|location/.test(lab)) return profile.locationFull || profile.city || profile.country || null;
     if (/^city\b|^town\b|town\/city/.test(lab)) return profile.city;
     if (/^state\b|state\/province|province/.test(lab)) return profile.state;
     if (/zip|postal/.test(lab)) return profile.zip || null;
     if (/address line 1|street address|^address\b/.test(lab)) return profile.addressLine1 || null;
     if (/current company|company name|employer|most recent company/.test(lab)) return profile.currentEmployer || null;
     if (/job title|recent job title|current title|role title|current role\b/.test(lab)) return profile.currentTitle || null;
+    if (/university|college|school|institution|alma mater/.test(lab)) return profile.school || null;
+    if (/what.*degree|which.*degree|your degree|highest degree|degree earned|degree obtained|your.*degree/.test(lab)) return profile.degree || null;
+    if (/field of study|major|speciali[sz]ation|discipline|concentration/.test(lab)) return profile.discipline || null;
+    if (/graduation year|year of graduation|expected graduation|graduating (class|year)/.test(lab)) return profile.eduEndYear || null;
     if (/phone/.test(lab)) return profile.phone || null;
     if (/years of (relevant )?(software|engineering|professional) experience|years of experience|yoe|how many years/.test(lab)) return profile.yoe || null;
     if (/start date|available start|when can you start|when (could|can) you (start|join)|available to (start|join)|earliest (month|date|time)|notice period/.test(lab)) {

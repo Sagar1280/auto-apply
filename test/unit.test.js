@@ -56,6 +56,26 @@ test('matcher: experience minimum 3+ years is rejected', () => {
   assert.equal(r.score, 0);
 });
 
+test('matcher: accepts relevant fresher and two-year roles and excludes advanced levels', () => {
+  for (const description of ['0-2 years of Java experience', 'Minimum of 1 year of Java experience', '2+ years with Java and Spring Boot']) {
+    const r = evaluate(job({ description }));
+    assert.equal(r.reject, false, description);
+    assert.ok(r.score >= 60, description);
+  }
+  for (const role_title of ['Senior Software Engineer', 'Staff Java Developer', 'SDE III', 'Software Engineer IV', 'Engineering Manager', 'Software Engineer (Mid Level)']) {
+    assert.equal(evaluate(job({ role_title })).reject, true, role_title);
+  }
+  assert.equal(evaluate(job({ description: '3-5 years of Java experience required' })).reject, true);
+  assert.equal(evaluate(job({ role_title: 'Recruiter' })).reject, true);
+});
+
+test('matcher: covers resume-related engineering specialties', () => {
+  for (const role_title of ['Java Developer', 'Backend Engineer', 'Full Stack Developer', 'Frontend Engineer',
+    'QA Automation Engineer', 'SDET', 'AI Automation Engineer', 'Applied AI Engineer', 'Data Engineer', 'Software Test Engineer']) {
+    assert.equal(evaluate(job({ role_title })).reject, false, role_title);
+  }
+});
+
 test('matcher: US-only work authorization is rejected', () => {
   const r = evaluate(job({ location: 'San Francisco, US', description: 'Must be authorized to work in the US.' }));
   assert.equal(r.reject, true);
@@ -117,6 +137,27 @@ test('location: remote India → india bucket', () => {
   assert.equal(c.bucket, 'india');
   assert.equal(c.eligible, true);
 });
+
+test('location: international contract role → ineligible (India-only mode: remote required)', () => {
+  const c = classifyLocation({
+    location: 'London, United Kingdom',
+    role_title: 'Contract Software Engineer',
+    description: '6-month contract engagement building Java backend services.',
+  });
+  assert.equal(c.bucket, 'ineligible');
+  assert.equal(c.eligible, false);
+});
+
+test('location: international permanent onsite role without sponsorship signal stays ineligible', () => {
+  const c = classifyLocation({
+    location: 'Singapore',
+    role_title: 'Software Engineer',
+    description: 'Full-time permanent role. Relocation offered.',
+  });
+  assert.equal(c.bucket, 'ineligible');
+  assert.equal(c.eligible, false);
+});
+
 
 // ── Duplicate detection / normalization ───────────────────────────────────
 

@@ -22,6 +22,7 @@
 
 const path = require('path');
 const fs = require('fs');
+const { resolveDropdown } = require('./deepseek');
 
 const SHOT_DIR = process.env.SHOT_DIR || path.join(__dirname, '..', '..', 'screenshots');
 // Private, gitignored drop file — never /tmp where other local users can read
@@ -170,6 +171,102 @@ async function robustPickSelect(page, fieldId, regex, opts = {}) {
     await sleep(300);
   }
   return false;
+}
+
+/**
+ * AI-assisted dropdown fallback.
+ *
+ * When robustPickSelect exhausts all deterministic retries, this helper:
+ *   1. Opens the dropdown and scrapes visible option texts from the DOM.
+ *   2. Calls DeepSeek with the field label + options + profile context.
+ *   3. If DeepSeek returns an exact option match, clicks it and verifies.
+ *   4. Falls back to null (never guesses) if the API is unavailable or fails.
+ *
+ * @param {Page}     page      Playwright page
+ * @param {string}   fieldId   react-select input id
+ * @param {string}   label     Human-readable field label for the AI prompt
+ * @param {object}   profile   Flat profile (toFlat() output)
+ * @param {string}   hint      Short context string ("education/school", etc.)
+ * @returns {string|null}      Committed value or null
+ */
+async function aiPickSelect(page, fieldId, label, profile, hint = '') {
+  if (!fieldId) return null;
+  try {
+    // Open the dropdown with a neutral click/focus so options load.
+    const cb = await controlBox(page, fieldId);
+    if (!cb) return null;
+    await cb.el.scrollIntoViewIfNeeded().catch(() => {});
+    await sleep(150);
+    try {
+      await cb.el.dispatchEvent('mousedown');
+      await sleep(80);
+      await cb.el.dispatchEvent('mouseup');
+      await sleep(700);
+    } catch { /* ignore */ }
+    if (await countOptions(page, fieldId) === 0) {
+      await page.evaluate((id) => { const e = document.getElementById(id); if (e) e.focus(); }, fieldId).catch(() => {});
+      await sleep(120);
+      await page.keyboard.press('ArrowDown').catch(() => {});
+      await sleep(600);
+    }
+
+    // Scrape option texts from the open dropdown.
+    let handles = await page.$$(`[id^="react-select-${fieldId}-option"]`);
+    if (!handles.length) {
+      const all = await page.$$('[role="option"], [class*="select__option"]');
+      handles = [];
+      for (const h of all) {
+        const id = await h.getAttribute('id').catch(() => '');
+        if (!/^iti-/.test(id || '')) handles.push(h);
+      }
+    }
+    const options = [];
+    for (const h of handles) {
+      const txt = ((await h.innerText().catch(() => '')) || '').trim();
+      if (txt) options.push(txt);
+    }
+
+    if (options.length === 0) {
+      await page.keyboard.press('Escape').catch(() => {});
+      return null;
+    }
+
+    console.log(`AI_DROPDOWN: "${label}" — ${options.length} options, asking DeepSeek…`);
+    const { match, reason } = await resolveDropdown(label, options, profile, hint);
+    console.log(`AI_DROPDOWN result: match="${match}" reason="${reason}"`);
+
+    if (!match) {
+      await page.keyboard.press('Escape').catch(() => {});
+      return null;
+    }
+
+    // Click the matching option (re-query in case DOM refreshed).
+    handles = await page.$$(`[id^="react-select-${fieldId}-option"]`);
+    if (!handles.length) {
+      const all = await page.$$('[role="option"], [class*="select__option"]');
+      handles = [];
+      for (const h of all) {
+        const id = await h.getAttribute('id').catch(() => '');
+        if (!/^iti-/.test(id || '')) handles.push(h);
+      }
+    }
+    for (const h of handles) {
+      const txt = ((await h.innerText().catch(() => '')) || '').trim();
+      if (txt.toLowerCase() === match.toLowerCase()) {
+        await h.click({ force: true }).catch(async () => { await h.evaluate((e) => e.click()).catch(() => {}); });
+        await sleep(500);
+        const committed = await committedValue(page, fieldId);
+        return (committed && committed.trim()) ? committed.trim() : match;
+      }
+    }
+
+    await page.keyboard.press('Escape').catch(() => {});
+    return null;
+  } catch (e) {
+    console.log(`AI_DROPDOWN error for "${label}": ${e.message}`);
+    await page.keyboard.press('Escape').catch(() => {});
+    return null;
+  }
 }
 
 async function pickLocation(page, fieldId, query) {
@@ -509,6 +606,15 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
           const rno = await robustPickSelect(page, f.id, /^No\b|^None\b|I do not|no,? |not applicable|^n\/a/i, { type: 'No' });
           if (rno) { picked = true; ans = rno; }
         }
+        // AI fallback: if deterministic strategies all failed, ask DeepSeek to
+        // pick from the visible options. Only for safe (non-demographic) fields.
+        if (!picked && !policy.isDemographic(f.label)) {
+          const aiMatch = await aiPickSelect(page, f.id, f.label, profile, typeFilter || '');
+          if (aiMatch) {
+            picked = true; ans = aiMatch;
+            console.log(`AI_DROPDOWN custom field resolved: "${f.label}" → "${aiMatch}"`);
+          }
+        }
         if (ans && picked) qa.push({ question: f.label, answer: ans });
         else result.warnings.push('select_pick_failed: ' + f.label.slice(0, 70));
       } else {
@@ -536,36 +642,130 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
       return [...idxs];
     });
     for (const i of eduIdx) {
-      // School: STRICT ordered matcher from the profile's school name. Type
-      // queries that actually return hits (full name, then leading tokens).
-      // No blind fallback: a visible failure beats a fabricated credential.
-      if (profile.school && await page.locator(`input[id="school--${i}"]`).count()) {
-        const schoolRe = phraseRegex(profile.school);
-        const tokens = profile.school.split(/[\s,.-]+/).filter(Boolean);
-        const queries = [profile.school, tokens.slice(0, 3).join(' '), tokens.slice(-2).join(' ')].filter(Boolean);
+      // School: smart short-prefix typing — type the shortest query that gets
+      // options to appear, then match against the full school regex. This avoids
+      // typing the whole name before the dropdown has even loaded.
+      //
+      // Priority order (stops as soon as a matching option is selected):
+      //   1. "NITK"          — abbreviation known to most boards
+      //   2. "National"      — first word (3-6 chars usually enough to filter)
+      //   3. Full alias list  — each alias tried with short + full type queries
+      //
+      // The match is always verified against phraseRegex(profile.school) — the
+      // canonical full name — so a similarly-named school is never accepted.
+      const schoolInputs = profile.schoolAliases && profile.schoolAliases.length
+        ? profile.schoolAliases
+        : (profile.school ? [profile.school] : []);
+      if (schoolInputs.length && await page.locator(`input[id="school--${i}"]`).count()) {
+        const strictRe = phraseRegex(profile.school);  // must match the final committed value
+        // Build type queries from short → long for each alias.
+        // For each alias: [abbreviation if detectable, first word, first 2 words, full alias]
+        const buildQueries = (alias) => {
+          const tokens = alias.split(/[\s,.()\-]+/).filter(Boolean);
+          const abbrev = tokens.filter((t) => /^[A-Z]/.test(t)).map((t) => t[0]).join('');
+          const q = [...new Set([
+            abbrev.length >= 3 ? abbrev : null,         // e.g. "NITK"
+            tokens[0],                                   // e.g. "National"
+            tokens.slice(0, 2).join(' '),                // e.g. "National Institute"
+            tokens.slice(0, 3).join(' '),                // e.g. "National Institute of"
+            alias,                                       // full alias
+          ].filter(Boolean))];
+          return q;
+        };
+        // The match regex just needs to find the school anywhere in option text.
+        const looseRe = new RegExp(
+          schoolInputs.map((a) => escapeRe(a.split(/[\s,.()\-]+/).filter(Boolean).slice(0, 3).join(' '))).join('|'),
+          'i'
+        );
+        const matchRe = strictRe.source.length > 10 ? strictRe : looseRe;
+
         let r = null;
-        for (const q of queries) {
-          r = await robustPickSelect(page, `school--${i}`, schoolRe, { type: q, timeout: 10000 });
-          if (r) break;
+        // First try with the short queries from each alias.
+        outerSchool: for (const alias of schoolInputs) {
+          for (const q of buildQueries(alias)) {
+            r = await robustPickSelect(page, `school--${i}`, matchRe, { type: q, timeout: 11000 });
+            if (r) break outerSchool;
+          }
         }
         if (r) qa.push({ question: 'School', answer: r });
-        else result.warnings.push('edu_school_failed');
+        else {
+          // All deterministic retries exhausted — ask DeepSeek to pick from visible options.
+          const aiMatch = await aiPickSelect(page, `school--${i}`, 'School', profile, 'education/school');
+          if (aiMatch) {
+            console.log(`AI_DROPDOWN school resolved: "${aiMatch}"`);
+            qa.push({ question: 'School', answer: aiMatch });
+          } else {
+            result.warnings.push('edu_school_failed');
+          }
+        }
       }
-      // Degree: fixed-option select.
-      if (profile.degree && await page.locator(`input[id="degree--${i}"]`).count()) {
-        const degRe = phraseRegex(profile.degree.replace(/'s/i, "'?s"));
-        let r = await robustPickSelect(page, `degree--${i}`, degRe || /degree/i, { type: profile.degree.split(/[\s']/)[0], timeout: 10000 });
-        if (!r) r = await robustPickSelect(page, `degree--${i}`, new RegExp(escapeRe(profile.degree.split(/[\s']/)[0]), 'i'), { timeout: 8000 });
+      // Degree: fixed-option select — smart alias iteration.
+      // Start with the shortest recognisable query ("B.Tech", "Bachelor"),
+      // stop as soon as one sticks.
+      const degreeInputs = profile.degreeAliases && profile.degreeAliases.length
+        ? profile.degreeAliases
+        : (profile.degree ? [profile.degree] : []);
+      if (degreeInputs.length && await page.locator(`input[id="degree--${i}"]`).count()) {
+        // Match regex: "bachelor" covers B.Tech / Bachelor of Technology / B.E.
+        const degMatchRe = /bachelor|b\.?tech|b\.?e\b/i;
+        const buildDegQueries = (deg) => {
+          const tokens = deg.split(/[\s'/.()\-]+/).filter(Boolean);
+          return [...new Set([
+            tokens[0],                       // e.g. "B.Tech" / "Bachelor"
+            tokens.slice(0, 2).join(' '),    // e.g. "Bachelor of"
+            deg,                             // full alias
+          ].filter(Boolean))];
+        };
+        let r = null;
+        outerDeg: for (const deg of degreeInputs) {
+          for (const q of buildDegQueries(deg)) {
+            r = await robustPickSelect(page, `degree--${i}`, degMatchRe, { type: q, timeout: 9000 });
+            if (r) break outerDeg;
+          }
+        }
         if (r) qa.push({ question: 'Degree', answer: r });
-        else result.warnings.push('edu_degree_failed');
+        else {
+          const aiMatch = await aiPickSelect(page, `degree--${i}`, 'Degree', profile, 'education/degree: B.Tech / Bachelor of Technology');
+          if (aiMatch) {
+            console.log(`AI_DROPDOWN degree resolved: "${aiMatch}"`);
+            qa.push({ question: 'Degree', answer: aiMatch });
+          } else {
+            result.warnings.push('edu_degree_failed');
+          }
+        }
       }
-      // Discipline: async typeahead.
-      if (profile.discipline && await page.locator(`input[id="discipline--${i}"]`).count()) {
-        const discRe = phraseRegex(profile.discipline);
-        let r = await robustPickSelect(page, `discipline--${i}`, discRe, { type: profile.discipline, timeout: 12000 });
-        if (!r) r = await robustPickSelect(page, `discipline--${i}`, new RegExp(escapeRe(profile.discipline.split(/\s/)[0]), 'i'), { type: profile.discipline.split(/\s/)[0], timeout: 10000 });
+      // Discipline: async typeahead — short prefix first, then aliases.
+      const discInputs = profile.disciplineAliases && profile.disciplineAliases.length
+        ? profile.disciplineAliases
+        : (profile.discipline ? [profile.discipline] : []);
+      if (discInputs.length && await page.locator(`input[id="discipline--${i}"]`).count()) {
+        // "Electronics" or "ECE" will narrow most boards to our discipline.
+        const discMatchRe = /electronics|communication|electrical|ece/i;
+        const buildDiscQueries = (disc) => {
+          const tokens = disc.split(/[\s&,]+/).filter(Boolean);
+          return [...new Set([
+            tokens[0],                       // e.g. "Electronics"
+            tokens.slice(0, 2).join(' '),    // e.g. "Electronics and"
+            disc,                            // full alias
+          ].filter(Boolean))];
+        };
+        let r = null;
+        outerDisc: for (const disc of discInputs) {
+          for (const q of buildDiscQueries(disc)) {
+            r = await robustPickSelect(page, `discipline--${i}`, discMatchRe, { type: q, timeout: 11000 });
+            if (r) break outerDisc;
+          }
+        }
         if (r) qa.push({ question: 'Discipline', answer: r });
-        else result.warnings.push('edu_discipline_failed');
+        else {
+          const aiMatch = await aiPickSelect(page, `discipline--${i}`, 'Discipline', profile, 'education/discipline: Electronics and Communication Engineering / ECE');
+          if (aiMatch) {
+            console.log(`AI_DROPDOWN discipline resolved: "${aiMatch}"`);
+            qa.push({ question: 'Discipline', answer: aiMatch });
+          } else {
+            result.warnings.push('edu_discipline_failed');
+          }
+        }
       }
       for (const [yid, val] of [[`start-year--${i}`, profile.eduStartYear], [`end-year--${i}`, profile.eduEndYear]]) {
         if (val && await page.locator(`input[id="${yid}"]`).count()) {

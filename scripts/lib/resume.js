@@ -11,7 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const pdf = require('pdf-parse');
-const { PDFDocument, rgb, StandardFonts } = require('pdfkit');
+const PDFDocument = require('pdfkit');
 
 const ROOT = path.join(__dirname, '..', '..');
 const TAILOR_DIR = path.join(ROOT, 'uploads', 'tailored');

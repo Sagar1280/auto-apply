@@ -1,0 +1,23 @@
+{
+  "$comment": "Public job boards verified for India hiring or India-based roles. Entries are board slugs mapped to display names.",
+  "ashby": {
+    "aiprise": "AiPrise",
+    "bjakcareer": "BJAK",
+    "glomo": "Glomo",
+    "pulsora inc": "Pulsora",
+    "cube": "CUBE",
+    "lyzr": "Lyzr"
+  },
+  "greenhouse": {
+    "groww": "Groww",
+    "inmobi": "InMobi",
+    "deepintent": "DeepIntent",
+    "superapp": "SuperApp"
+  },
+  "lever": {
+    "meesho": "Meesho",
+    "cred": "CRED",
+    "freshworks": "Freshworks",
+    "entrata": "Entrata"
+  }
+}

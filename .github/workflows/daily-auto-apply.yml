@@ -73,9 +73,9 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ENABLE_LIVE_APPLY: ${{ vars.ENABLE_LIVE_APPLY || 'false' }}
           MAX_INDIA_APPLICATIONS: '5'
-          MAX_INTL_APPLICATIONS: '5'
-          MAX_TOTAL_APPLICATIONS: '10'
-          MIN_MATCH_SCORE: '70'
+          MAX_INTL_APPLICATIONS: '0'
+          MAX_TOTAL_APPLICATIONS: '5'
+          MIN_MATCH_SCORE: '60'
 
       - name: Upload daily report
         if: always()

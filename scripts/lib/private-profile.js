@@ -50,7 +50,32 @@ function loadProfile() {
     },
     education: {
       school: 'National Institute of Technology Karnataka (NITK), Surathkal',
-      degree: 'B.Tech', discipline: 'Electronics and Communication Engineering',
+      school_aliases: [
+        'National Institute of Technology Karnataka',
+        'National Institute of Technology Karnataka Surathkal',
+        'NITK Surathkal',
+        'NIT Karnataka',
+        'National Institute of Technology, Karnataka',
+      ],
+      degree: 'B.Tech',
+      degree_aliases: [
+        'Bachelor of Technology',
+        "Bachelor's Degree",
+        'Bachelor of Technology (B.Tech)',
+        'B.Tech.',
+        'BTech',
+        'Bachelor of Engineering (B.E.)',
+        'B.E.',
+      ],
+      discipline: 'Electronics and Communication Engineering',
+      discipline_aliases: [
+        'Electronics & Communication Engineering',
+        'Electronics and Communication',
+        'Electrical and Electronics Engineering',
+        'Electronics Engineering',
+        'Electronics & Communication',
+        'ECE',
+      ],
       edu_start_year: '2022', edu_end_year: '2026',
     },
     work_authorization: {
@@ -97,6 +122,9 @@ function toFlat() {
     city: p.location.city || '', state: p.location.state || '',
     country: p.location.country || 'India', zip: p.location.zip || '',
     addressLine1: p.location.address_line1 || '',
+    // Derived location strings — only from verified fields, never invented.
+    locationFull: [p.location.city, p.location.state, p.location.country].filter(Boolean).join(', '),
+    location: [p.location.city, p.location.state, p.location.country].filter(Boolean).join(', '),
 
     currentlyEmployed: !!p.employment.currently_employed,
     currentEmployer: p.employment.current_employer || '',
@@ -105,6 +133,15 @@ function toFlat() {
 
     school: p.education.school || '', degree: p.education.degree || '',
     discipline: p.education.discipline || '',
+    schoolAliases: Array.isArray(p.education.school_aliases)
+      ? [...new Set([p.education.school, ...(p.education.school_aliases || [])].filter(Boolean))]
+      : (p.education.school ? [p.education.school] : []),
+    degreeAliases: Array.isArray(p.education.degree_aliases)
+      ? [...new Set([p.education.degree, ...(p.education.degree_aliases || [])].filter(Boolean))]
+      : (p.education.degree ? [p.education.degree] : []),
+    disciplineAliases: Array.isArray(p.education.discipline_aliases)
+      ? [...new Set([p.education.discipline, ...(p.education.discipline_aliases || [])].filter(Boolean))]
+      : (p.education.discipline ? [p.education.discipline] : []),
     eduStartYear: p.education.edu_start_year || '', eduEndYear: p.education.edu_end_year || '',
 
     workAuthorized: !!p.work_authorization.work_authorized,

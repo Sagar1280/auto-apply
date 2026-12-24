@@ -2,7 +2,7 @@
 //
 // Flow:
 //   discover → dedupe → classify location → evaluate (match + DeepSeek) → rank
-//   → select up to 5 India + 5 international (score >= 70) → tailor resume →
+//   → select up to 5 India + 5 international (score >= 60 by default) → tailor resume →
 //   apply (ATS engine + pre-submit gate + submission verification) → record
 //   → daily report.
 //
@@ -14,6 +14,7 @@
 
 const fs = require('fs');
 const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 const store = require('../server/lib/store');
 const { discoverJobs } = require('./lib/sources');
@@ -29,13 +30,13 @@ const { applyGreenhouseRole } = require('./lib/greenhouse');
 const { applyLeverRole } = require('./lib/lever');
 const { applyGate } = require('./lib/gate');
 
-const ROOT = path.join(__dirname, '..', '..');
+const ROOT = path.join(__dirname, '..');
 const RESUME_DIR = path.join(ROOT, 'uploads');
 const RESUME_PATH = path.join(RESUME_DIR, 'resume.pdf');
 
 const MAX_INDIA = Number(process.env.MAX_INDIA_APPLICATIONS || 5);
-const MAX_INTL = Number(process.env.MAX_INTL_APPLICATIONS || 5);
-const MAX_TOTAL = Number(process.env.MAX_TOTAL_APPLICATIONS || 10);
+const MAX_INTL = 0;   // International disabled — India only for now
+const MAX_TOTAL = MAX_INDIA;
 const MIN_SCORE = Number(process.env.MIN_MATCH_SCORE || 60);
 
 const DRY_RUN = process.argv.includes('--dry-run');
@@ -92,10 +93,10 @@ async function upsertProfile(flat) {
   if (!row) {
     const cols = Object.keys(values).join(', ');
     const paramList = store.PG ? Object.keys(values).map((_, i) => `$${i + 1}`).join(', ') : Object.keys(values).map(() => '?').join(', ');
-    const r = await store.prepare(`INSERT INTO profiles (${cols}) VALUES (${paramList})`).run(...Object.values(values));
+    const r = await store.prepare(`INSERT INTO profiles (${cols}) VALUES (${paramList})${store.PG ? ' RETURNING id' : ''}`).run(...Object.values(values));
     row = { id: r.lastInsertRowid };
   } else {
-    const sets = Object.keys(values).map((k, i) => store.PG ? `${k} = \$${i + 1}` : `${k} = ?`).join(', ');
+    const sets = Object.keys(values).map((k) => `${k} = ?`).join(', ');
     await store.prepare(`UPDATE profiles SET ${sets} WHERE id = ?`).run(...Object.values(values), row.id);
   }
   return row.id;
@@ -103,7 +104,7 @@ async function upsertProfile(flat) {
 
 async function alreadyProcessed(profileId, companyKey, roleKey, roleUrlKey) {
   const ev = await store.prepare(`
-    SELECT id, status, match_score AS score, bucket FROM job_evaluations
+    SELECT id, status, match_score AS score, bucket, match_reasons, location FROM job_evaluations
     WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR (? IS NOT NULL AND role_url_key = ?))
     ORDER BY discovered_at DESC LIMIT 1
   `).get(profileId, companyKey, roleKey, roleUrlKey, roleUrlKey);
@@ -143,7 +144,21 @@ async function run() {
     const rk = roleKey(raw.role_title || raw.title);
     const ruk = store.normalizeUrl(raw.role_url || raw.url);
     const existing = await alreadyProcessed(profileId, ck, rk, ruk);
-    if (existing) continue; // never re-process a job we already evaluated/applied
+    if (existing) {
+      // Retry Ready / Evaluated rows (never selected last run) and Failed rows
+      // (transient engine/network errors). Needs Review and Submitted stay
+      // blocked — deliberate no-reapply fences.
+      if (['Ready', 'Evaluated', 'Failed'].includes(existing.status) && existing.score >= MIN_SCORE) {
+        const loc = classifyLocation(raw);
+        const match = evaluateJob(raw);
+        if (loc.eligible && !match.reject) {
+          evaluations.push({ ...raw, ...match, id: existing.id, score: existing.score,
+            bucket: loc.bucket, location: loc.location, status: existing.status,
+            companyKey: ck, roleKey: rk, roleUrlKey: ruk });
+        }
+      }
+      continue;
+    }
 
     const loc = classifyLocation(raw);
     if (!loc.eligible) {
@@ -177,15 +192,15 @@ async function run() {
     const reject = match.reject || score < MIN_SCORE || loc.bucket === 'ineligible';
     const status = reject ? 'Rejected' : 'Evaluated';
 
-    await store.prepare(`
+    const insertRes = await store.prepare(`
       INSERT INTO job_evaluations (profile_id,company,role_title,role_url,company_key,role_key,role_url_key,ats,bucket,location,salary,match_score,match_reasons,status,description,evaluated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${store.sqlNow})
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${store.sqlNow})${store.PG ? ' RETURNING id' : ''}
     `).run(
       profileId, raw.company, raw.role_title || raw.title, raw.role_url || raw.url || null, ck, rk, ruk, raw.ats,
       loc.bucket, loc.location, null, score, JSON.stringify(match.reasons), status, raw.description || raw.notes || ''
     );
 
-    evaluations.push({ ...raw, ...match, bucket: loc.bucket, location: loc.location, status, companyKey: ck, roleKey: rk, roleUrlKey: ruk });
+    evaluations.push({ ...raw, ...match, reject, rejectReason: match.rejectReason || (reject ? 'below_match_threshold' : null), id: insertRes.lastInsertRowid, bucket: loc.bucket, location: loc.location, status, companyKey: ck, roleKey: rk, roleUrlKey: ruk });
     if (loc.bucket === 'india') indiaDiscovered++; else intlDiscovered++;
   }
 
@@ -205,17 +220,43 @@ async function run() {
 
   // ── Apply ───────────────────────────────────────────────────────────────
   let indiaSubmitted = 0, intlSubmitted = 0, totalSubmitted = 0;
+  let indiaAttempts = 0, intlAttempts = 0;
+  // Count earlier submissions and uncertain clicks today across process runs.
+  const prior = await store.prepare(
+    "SELECT bucket, COUNT(*) AS n FROM job_evaluations WHERE profile_id = ? " +
+    "AND (applied_at IS NOT NULL OR submitted_at IS NOT NULL) " +
+    "AND date(COALESCE(applied_at, submitted_at)) = " + store.sqlToday + " GROUP BY bucket"
+  ).all(profileId);
+  const priorIndia = Number(prior.find((r) => r.bucket === 'india')?.n || 0);
+  const priorIntl = Number(prior.find((r) => r.bucket === 'international')?.n || 0);
   const results = [];
 
-  const { browser, ctx, persistent } = await connectBrowser();
+  let { browser, ctx, persistent } = await connectBrowser();
+  /** Reconnect after a crashed/closed context; returns true when usable again. */
+  const ensureBrowser = async () => {
+    try {
+      const p = await ctx.newPage();
+      await p.close();
+      return true;
+    } catch {
+      try { await closeBrowser({ browser, ctx, persistent }); } catch { /* already dead */ }
+      try {
+        ({ browser, ctx, persistent } = await connectBrowser());
+        return true;
+      } catch (e2) {
+        log(`BROWSER RECONNECT failed: ${e2.message}`);
+        return false;
+      }
+    }
+  };
   try {
     for (const e of selected) {
-      if (totalSubmitted >= MAX_TOTAL) {
+      if (priorIndia + priorIntl + indiaAttempts + intlAttempts >= MAX_TOTAL) {
         log(`Daily total cap (${MAX_TOTAL}) reached — stopping.`);
         break;
       }
       const cap = e.bucket === 'india' ? MAX_INDIA : MAX_INTL;
-      const submittedSoFar = e.bucket === 'india' ? indiaSubmitted : intlSubmitted;
+      const submittedSoFar = e.bucket === 'india' ? priorIndia + indiaAttempts : priorIntl + intlAttempts;
       if (submittedSoFar >= cap) {
         log(`SKIP (bucket cap reached): ${e.company} — ${e.role_title}`);
         results.push({ ...e, outcome: 'skipped_cap', reason: `${e.bucket} cap reached` });
@@ -230,45 +271,88 @@ async function run() {
         continue;
       }
 
-      // Tailor resume for this role.
+      // User rule: upload the ORIGINAL single resume only — no tailored
+      // variants. Tailoring stays available for future use behind a flag.
       let tailoredPath = resumePath;
       let tailoring = [];
-      try {
-        const t = await tailorResume(resumePath, e, path.join(RESUME_DIR, 'tailored', `tailored_${store.normalizeKey(e.company)}_${store.normalizeKey(e.role_title || e.title)}_${Date.now()}.pdf`));
-        tailoredPath = t.tailoredPath; tailoring = t.changes;
-      } catch (err) {
-        log(`Tailoring failed for ${e.company}, using original resume: ${err.message}`);
+      if (process.env.ENABLE_RESUME_TAILORING === 'true') {
+        try {
+          const t = await tailorResume(resumePath, e, path.join(RESUME_DIR, 'tailored', `tailored_${store.normalizeKey(e.company)}_${store.normalizeKey(e.role_title || e.title)}_${Date.now()}.pdf`));
+          tailoredPath = t.tailoredPath; tailoring = t.changes;
+        } catch (err) {
+          log(`Tailoring failed for ${e.company}, using original resume: ${err.message}`);
+        }
       }
 
-      const appProfile = { ...flat, resume: tailoredPath, resumeFilename: path.basename(tailoredPath) };
+      // App profile uses the ORIGINAL single resume — tailored variants are
+      // disabled (user rule) unless ENABLE_RESUME_TAILORING=true.
+      const appProfile = { ...flat, resume: resumePath, resumeFilename: path.basename(resumePath) };
       const appPolicy = buildPolicy(appProfile);
       const role = {
         company: e.company, role_title: e.role_title || e.title, title: e.role_title || e.title,
-        url: e.role_url || e.url, ats: e.ats || detectAts(e.role_url || e.url),
+        url: e.role_url || e.url, ats: ['ashby', 'greenhouse', 'lever'].includes(e.ats) ? e.ats : detectAts(e.role_url || e.url),
       };
 
       const ats = role.ats;
       if (!ats) {
         log(`SKIP (unsupported ATS): ${e.company} — ${e.role_title}`);
-        await store.prepare(`UPDATE job_evaluations SET status='Failed', rejection_reason='unsupported_ats' WHERE id = ?`).run(e.id);
-        results.push({ ...e, outcome: 'failed', reason: 'unsupported_ats' });
+        await store.prepare(`UPDATE job_evaluations SET status='Evaluated', rejection_reason='unsupported_ats' WHERE id = ?`).run(e.id);
+        results.push({ ...e, outcome: 'skipped_unsupported_ats', reason: 'unsupported_ats' });
         continue;
       }
+
+      // One page per role — the ATS engines drive a Playwright PAGE, not a context.
+      let page;
+      try {
+        page = await ctx.newPage();
+      } catch (err) {
+        log(`Page open failed for ${e.company} (${err.message}) — attempting browser reconnect`);
+        if (!(await ensureBrowser())) {
+          await store.prepare(`UPDATE job_evaluations SET status='Failed', rejection_reason=? WHERE id = ?`).run('page_open_failed:' + err.message, e.id);
+          results.push({ ...e, outcome: 'failed', reason: 'page_open_failed' });
+          continue;
+        }
+        try { page = await ctx.newPage(); } catch (err2) {
+          await store.prepare(`UPDATE job_evaluations SET status='Failed', rejection_reason=? WHERE id = ?`).run('page_open_failed:' + err2.message, e.id);
+          results.push({ ...e, outcome: 'failed', reason: 'page_open_failed' });
+          continue;
+        }
+      }
+
+      const runEngine = async () => (ats === 'ashby' ? applyAshbyRole : ats === 'greenhouse' ? applyGreenhouseRole : applyLeverRole)(
+        page, role, appPolicy, DRY_RUN ? { dryRun: true } : {
+          dryRun: false,
+          beforeSubmit: async () => {
+            // Mark the submission fence immediately before the click.
+            await store.prepare(`UPDATE job_evaluations SET submitted_at = ${store.sqlNow} WHERE id = ?`).run(e.id);
+            if (e.bucket === 'india') indiaAttempts++; else intlAttempts++;
+            log(`SUBMIT_FENCE_SET — ${e.company} — ${e.role_title}`);
+          },
+        }
+      );
 
       if (DRY_RUN) {
         // Dry run: fill the form via the engine but do not click submit.
         let engineResult;
         try {
-          engineResult = await (ats === 'ashby' ? applyAshbyRole : ats === 'greenhouse' ? applyGreenhouseRole : applyLeverRole)(
-            ctx, role, appPolicy, { dryRun: true }
-          );
+          engineResult = await runEngine();
         } catch (err) {
-          engineResult = { status: 'failed', note: 'engine_error:' + err.message, submitClicked: false, warnings: [] };
+          if (/has been closed/i.test(err.message || '')) {
+            // Context crashed mid-fill: reconnect and retry this role once.
+            log(`Browser died mid-fill for ${e.company} — reconnecting and retrying once`);
+            if (await ensureBrowser()) {
+              try { page = await ctx.newPage(); engineResult = await runEngine(); } catch (e3) {
+                engineResult = { status: 'failed', note: 'engine_error:' + e3.message, submitClicked: false, warnings: [] };
+              }
+            }
+          }
+          if (!engineResult) engineResult = { status: 'failed', note: 'engine_error:' + err.message, submitClicked: false, warnings: [] };
         }
         log(`DRY_RUN: ${e.company} — ${e.role_title} (${ats}) ${engineResult.status} ${engineResult.note || ''}`);
         await store.prepare(`UPDATE job_evaluations SET status='Ready', tailored_resume_path=?, resume_used=?, match_reasons=? WHERE id = ?`)
           .run(tailoredPath, path.basename(tailoredPath), JSON.stringify(tailoring), e.id);
         results.push({ ...e, outcome: 'dry_run', tailoredResume: tailoredPath, warnings: engineResult.warnings });
+        await page.close().catch(() => {});
         continue;
       }
 
@@ -276,12 +360,13 @@ async function run() {
       let engineResult;
       try {
         engineResult = await (ats === 'ashby' ? applyAshbyRole : ats === 'greenhouse' ? applyGreenhouseRole : applyLeverRole)(
-          ctx, role, appPolicy,
+          page, role, appPolicy,
           {
             dryRun: false,
             beforeSubmit: async () => {
               // Mark the submission fence immediately before the click.
               await store.prepare(`UPDATE job_evaluations SET submitted_at = ${store.sqlNow} WHERE id = ?`).run(e.id);
+              if (e.bucket === 'india') indiaAttempts++; else intlAttempts++;
               log(`SUBMIT_FENCE_SET — ${e.company} — ${e.role_title}`);
             },
           }
@@ -332,6 +417,7 @@ async function run() {
       }
 
       results.push({ ...e, outcome, tailoredResume: tailoredPath, shot: engineResult.shot, warnings: engineResult.warnings });
+      await page.close().catch(() => {});
       await new Promise((r) => setTimeout(r, 1500));
     }
   } finally {

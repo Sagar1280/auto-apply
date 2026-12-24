@@ -2,17 +2,20 @@
 //
 // Classifies a discovered job into one of three buckets:
 //   'india'        — role is in India (any city, hybrid/onsite/remote India)
-//   'international'— role outside India that an India-based applicant may apply to:
-//                    worldwide remote explicitly open to India, or a role in
-//                    Europe/UK/UAE/Singapore/etc. with explicit India-eligible or
-//                    visa-sponsorship language
-//   'ineligible'   — requires work authorization / citizenship / residency the
-//                    applicant does not have (e.g. US-only, "must be authorized
-//                    to work in X without sponsorship", remote-US-only, etc.)
+//   'international'— role OUTSIDE India that an India-based applicant can apply to.
+//                    USER RULES (both must hold):
+//                      a) The role must be explicitly REMOTE (worldwide or
+//                         India-eligible). Onsite / hybrid international roles
+//                         are ALWAYS ineligible regardless of contract type.
+//                      b) No work-authorization blocker in the description.
+//                    Contract/freelance signals are still used to confirm remote
+//                    contract roles are eligible, but they do NOT override the
+//                    remote requirement.
+//   'ineligible'   — everything else: onsite/hybrid abroad, country-locked
+//                    remote, US-only auth, "no sponsorship", no location, etc.
 //
 // Rule: never assume "remote" means open worldwide. A role is international-
-// eligible only when the description/location explicitly signals India
-// eligibility or worldwide-remote openness.
+// eligible ONLY when the location/description explicitly signals it.
 
 'use strict';
 
@@ -35,6 +38,14 @@ const REMOTE_COUNTRY_RE = /\bremote\s+(in\s+)?(usa|united states|us|uk|united ki
 
 // Non-India onsite/hybrid in a target-intl country without India-eligible signal.
 const INTL_ONSITE_RE = /\b(onsite|on-?site|hybrid|relocate|relocation)\b/i;
+
+// Explicit remote signal — must appear in location OR title OR description.
+// A job is "remote" only when this fires.
+const REMOTE_RE = /\b(remote|work from (home|anywhere)|fully remote|wfh|distributed|async|async-first|anywhere)\b/i;
+
+// Contract-based engagement signals — used as a secondary confirmation that
+// a remote contract role is eligible (remote requirement still applies).
+const CONTRACT_RE = /\b(contract|contractor|contracting|freelance|freelancer|b2b|contract[- ]to[- ]hire|c2h|fixed[- ]term)\b/i;
 
 function fullText(job) {
   return [job.location, job.role_title, job.description, job.notes, job.company, job.raw_location].filter(Boolean).join(' ');
@@ -64,6 +75,20 @@ function hasIntlOnsite(text) {
   return INTL_ONSITE_RE.test(text);
 }
 
+function isContractBased(job) {
+  return CONTRACT_RE.test(job.role_title || job.title || '')
+    || CONTRACT_RE.test(job.location || job.raw_location || '')
+    || CONTRACT_RE.test(job.employment_type || '')
+    || CONTRACT_RE.test(job.description || job.notes || '');
+}
+
+function isExplicitlyRemote(job) {
+  // Remote must appear in location, title, or description — not just implied.
+  return REMOTE_RE.test(job.location || job.raw_location || '')
+    || REMOTE_RE.test(job.role_title || job.title || '')
+    || REMOTE_RE.test(job.description || job.notes || '');
+}
+
 /**
  * Classify a job.
  *
@@ -91,35 +116,32 @@ function classifyLocation(job) {
       return { bucket: 'ineligible', eligible: false, location, reason: 'Remote role locked to a country the applicant is not authorized to work in' };
     }
 
-    // Explicit worldwide-remote + India-eligible → international eligible.
+    // Work-authorization blockers apply regardless — requires local right to work.
+    if (hasAuthBlock(text)) {
+      return { bucket: 'ineligible', eligible: false, location, reason: 'International role requires work authorization the applicant does not have' };
+    }
+
+    // USER RULE: international roles must be REMOTE. Onsite/hybrid abroad is
+    // always ineligible — the applicant is India-based with no local work auth.
+    if (!isExplicitlyRemote(job)) {
+      return { bucket: 'ineligible', eligible: false, location, reason: 'International role is not explicitly remote (onsite/hybrid abroad — applicant is India-based)' };
+    }
+
+    // Remote confirmed — now check India eligibility.
     if (isWorldwideOrIndiaEligible(text)) {
       return {
         bucket: 'international', eligible: true, location,
-        reason: 'Worldwide remote / explicitly open to applicants from India',
+        reason: 'Remote worldwide / explicitly open to applicants from India',
       };
     }
 
-    // Onsite/hybrid in an eligible-intl region without an India-eligible or
-    // sponsorship signal → ineligible (would need local work auth).
-    if (isIntlRegion(location) && hasIntlOnsite(text) && !isWorldwideOrIndiaEligible(text)) {
-      return { bucket: 'ineligible', eligible: false, location, reason: 'Onsite/hybrid international role with no India-eligible or sponsorship signal' };
-    }
-
-    // Eligible-intl region with no onsite signal but no India-eligible signal:
-    // don't assume remote = worldwide → ineligible.
-    if (isIntlRegion(location)) {
-      return { bucket: 'ineligible', eligible: false, location, reason: 'International role with no explicit India-eligible or worldwide-remote signal' };
-    }
-
-    // Plain "remote"/"worldwide"/"anywhere" with no India-eligible signal →
-    // ineligible (assume not worldwide).
-    return { bucket: 'ineligible', eligible: false, location, reason: 'Remote role with no worldwide-remote or India-eligible signal' };
+    // Remote but not explicitly India-eligible → ineligible (fail closed;
+    // never assume worldwide-open without an explicit signal).
+    return { bucket: 'ineligible', eligible: false, location, reason: 'Remote international role with no explicit India-eligible or worldwide-remote signal' };
   }
 
   // ── India bucket: decided by the location field ──────────────────────────
   if (isIndiaLocation(location)) {
-    // An India-located role that explicitly bars Indian work auth is ineligible
-    // (defensive; unusual).
     if (hasAuthBlock(text)) {
       return { bucket: 'ineligible', eligible: false, location, reason: 'India role with unsupported work-authorization requirement' };
     }
@@ -130,4 +152,4 @@ function classifyLocation(job) {
   return { bucket: 'ineligible', eligible: false, location, reason: 'No recognizable location; fail closed' };
 }
 
-module.exports = { classifyLocation, isIndiaLocation, isIntlRegion, isWorldwideOrIndiaEligible, hasAuthBlock, isRemoteCountryLocked };
+module.exports = { classifyLocation, isIndiaLocation, isIntlRegion, isWorldwideOrIndiaEligible, hasAuthBlock, isRemoteCountryLocked, isContractBased, isExplicitlyRemote };
