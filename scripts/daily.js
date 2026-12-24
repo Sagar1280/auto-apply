@@ -103,7 +103,7 @@ async function upsertProfile(flat) {
 
 async function alreadyProcessed(profileId, companyKey, roleKey, roleUrlKey) {
   const ev = await store.prepare(`
-    SELECT id, status, score, bucket FROM job_evaluations
+    SELECT id, status, match_score AS score, bucket FROM job_evaluations
     WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR (? IS NOT NULL AND role_url_key = ?))
     ORDER BY discovered_at DESC LIMIT 1
   `).get(profileId, companyKey, roleKey, roleUrlKey, roleUrlKey);
@@ -149,10 +149,10 @@ async function run() {
     if (!loc.eligible) {
       await store.prepare(`
         INSERT INTO job_evaluations (profile_id,company,role_title,role_url,company_key,role_key,role_url_key,ats,bucket,location,salary,match_score,match_reasons,status,rejection_reason,description,evaluated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,'Rejected',?,?,${store.sqlNow})
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'Rejected',?,?,${store.sqlNow})
       `).run(
-        profileId, raw.company, raw.role_title || raw.title, raw.role_url || raw.url, ck, rk, ruk, raw.ats,
-        loc.bucket, loc.location, null, JSON.stringify([loc.reason]), loc.reason, raw.description || raw.notes || ''
+        profileId, raw.company, raw.role_title || raw.title, raw.role_url || raw.url || null, ck, rk, ruk, raw.ats,
+        loc.bucket, loc.location, null, 0, JSON.stringify([loc.reason]), loc.reason, raw.description || raw.notes || ''
       );
       if (loc.bucket === 'india') indiaDiscovered++; else intlDiscovered++;
       continue;
@@ -181,7 +181,7 @@ async function run() {
       INSERT INTO job_evaluations (profile_id,company,role_title,role_url,company_key,role_key,role_url_key,ats,bucket,location,salary,match_score,match_reasons,status,description,evaluated_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${store.sqlNow})
     `).run(
-      profileId, raw.company, raw.role_title || raw.title, raw.role_url || raw.url, ck, rk, ruk, raw.ats,
+      profileId, raw.company, raw.role_title || raw.title, raw.role_url || raw.url || null, ck, rk, ruk, raw.ats,
       loc.bucket, loc.location, null, score, JSON.stringify(match.reasons), status, raw.description || raw.notes || ''
     );
 
