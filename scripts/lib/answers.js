@@ -112,6 +112,24 @@ function buildPolicy(profile) {
     if (/what.*degree|which.*degree|your degree|highest degree|degree earned|degree obtained|your.*degree/.test(lab)) return profile.degree || null;
     if (/field of study|major|speciali[sz]ation|discipline|concentration/.test(lab)) return profile.discipline || null;
     if (/graduation year|year of graduation|expected graduation|graduating (class|year)/.test(lab)) return profile.eduEndYear || null;
+
+    // ── Address fields — handle 1, 2, or 3-field layouts ───────────────────
+    // Single combined field: return full address on one line
+    if (/^address$|^full address|complete address|mailing address$|home address$|residential address/.test(lab)) {
+      return [profile.addressLine1, profile.city, profile.state, profile.zip, profile.country].filter(Boolean).join(', ');
+    }
+    // Line 1 (street / building)
+    if (/address line 1|address line1|street address|^address\b(?!.*line 2)|addr line 1/.test(lab)) return profile.addressLine1 || null;
+    // Line 2 (apartment / unit) — we don't have one, leave blank
+    if (/address line 2|address line2|apt\.?|apartment|suite|unit number|floor|addr line 2/.test(lab)) return null;
+    // City
+    if (/^city\b|^city\*|town\/city|city name|^town\b|city of residence|your city/.test(lab)) return profile.city || null;
+    // State / Province
+    if (/^state\b|state\/province|province|^region\b/.test(lab)) return profile.state || null;
+    // Zip / Postal / PIN
+    if (/zip|postal|pin\s*code|pincode/.test(lab)) return profile.zip || null;
+    // "City, State" combined
+    if (/city.{0,5}state|city.{0,5}province/.test(lab)) return [profile.city, profile.state].filter(Boolean).join(', ') || null;
     if (/phone/.test(lab)) return profile.phone || null;
     if (/years of (relevant )?(software|engineering|professional) experience|years of experience|yoe|how many years/.test(lab)) return profile.yoe || null;
     if (/start date|available start|when can you start|when (could|can) you (start|join)|available to (start|join)|earliest (month|date|time)|notice period/.test(lab)) {

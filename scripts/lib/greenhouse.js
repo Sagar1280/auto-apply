@@ -86,12 +86,22 @@ async function controlBox(page, fieldId) {
   try { const box = await el.boundingBox(); return { el, box }; } catch { return { el, box: null }; }
 }
 
-// ROBUST react-select picker: (a) dispatch mousedown/up, (a2) physical mouse,
-// (c) focus + type-to-filter, (b) click matching portal option, (d) verify.
+// ROBUST react-select picker.
+//
+// Tries up to PLAYWRIGHT_RETRY_LIMIT (3) Playwright-driven attempts per call:
+//   attempt 1: dispatch mousedown/up  → wait for options → click match
+//   attempt 2: physical mouse click   → wait for options → click match
+//   attempt 3: keyboard focus + type  → wait for options → click match
+//
+// Returns the committed single-value string on success, false on failure.
+// Callers should escalate to aiPickSelect only after this returns false.
+const PLAYWRIGHT_RETRY_LIMIT = 3;
+
 async function robustPickSelect(page, fieldId, regex, opts = {}) {
   if (!fieldId) return false;
   const { type = null, timeout = 14000 } = opts;
-  const deadline = Date.now() + timeout;
+  // Per-attempt timeout = total timeout / retry limit, min 3 s.
+  const attemptMs = Math.max(3000, Math.floor(timeout / PLAYWRIGHT_RETRY_LIMIT));
 
   async function clickMatch() {
     let handles = await page.$$(`[id^="react-select-${fieldId}-option"]`);
@@ -114,7 +124,8 @@ async function robustPickSelect(page, fieldId, regex, opts = {}) {
     return null;
   }
 
-  while (Date.now() < deadline) {
+  for (let attempt = 1; attempt <= PLAYWRIGHT_RETRY_LIMIT; attempt++) {
+    const deadline = Date.now() + attemptMs;
     await page.keyboard.press('Escape').catch(() => {});
     await sleep(200);
     const cb = await controlBox(page, fieldId);
@@ -123,15 +134,18 @@ async function robustPickSelect(page, fieldId, regex, opts = {}) {
     await sleep(150);
 
     let opened = false;
-    try {
-      await cb.el.dispatchEvent('mousedown');
-      await sleep(80);
-      await cb.el.dispatchEvent('mouseup');
-      await sleep(550);
-      if (await countOptions(page, fieldId) > 0) opened = true;
-    } catch { /* try next approach */ }
 
-    if (!opened) {
+    if (attempt === 1) {
+      // Attempt 1: synthetic mousedown/up events
+      try {
+        await cb.el.dispatchEvent('mousedown');
+        await sleep(80);
+        await cb.el.dispatchEvent('mouseup');
+        await sleep(550);
+        if (await countOptions(page, fieldId) > 0) opened = true;
+      } catch { /* fall through */ }
+    } else if (attempt === 2) {
+      // Attempt 2: physical mouse click
       const box = cb.box || (await cb.el.boundingBox().catch(() => null));
       if (box) {
         try {
@@ -141,15 +155,24 @@ async function robustPickSelect(page, fieldId, regex, opts = {}) {
           await page.mouse.up();
           await sleep(550);
           if (await countOptions(page, fieldId) > 0) opened = true;
-        } catch { /* try next approach */ }
+        } catch { /* fall through */ }
       }
     }
 
+    // Attempt 3 (or any attempt that didn't open yet): keyboard focus + type
     if (!opened || type) {
       await page.evaluate((id) => { const e = document.getElementById(id); if (e) e.focus(); }, fieldId).catch(() => {});
       await sleep(120);
-      if (type) { await page.keyboard.type(type, { delay: 40 }); await sleep(800); }
-      else { await page.keyboard.press('ArrowDown').catch(() => {}); await sleep(500); }
+      if (type) {
+        // Clear existing text before typing to avoid stale prefix accumulation.
+        await page.keyboard.press('ControlOrMeta+a').catch(() => {});
+        await sleep(50);
+        await page.keyboard.type(type, { delay: 40 });
+        await sleep(900);
+      } else {
+        await page.keyboard.press('ArrowDown').catch(() => {});
+        await sleep(500);
+      }
       if (await countOptions(page, fieldId) > 0) opened = true;
     }
 
@@ -168,29 +191,42 @@ async function robustPickSelect(page, fieldId, regex, opts = {}) {
         if (committed && regex.test(committed)) return committed.trim();
       }
     }
+
+    console.log(`robustPickSelect attempt ${attempt}/${PLAYWRIGHT_RETRY_LIMIT} failed for "${fieldId}" type="${type || ''}"`);
     await sleep(300);
+    // Clear typed text before next attempt so the field is clean.
+    if (type) {
+      await page.keyboard.press('Escape').catch(() => {});
+      await sleep(150);
+      await page.evaluate((id) => { const e = document.getElementById(id); if (e) { e.focus(); e.select(); } }, fieldId).catch(() => {});
+      await page.keyboard.press('ControlOrMeta+a').catch(() => {});
+      await page.keyboard.press('Delete').catch(() => {});
+      await sleep(200);
+    }
   }
   return false;
 }
 
 /**
- * AI-assisted dropdown fallback.
+ * AI-assisted dropdown fallback — called only after all Playwright retries fail.
  *
- * When robustPickSelect exhausts all deterministic retries, this helper:
- *   1. Opens the dropdown and scrapes visible option texts from the DOM.
- *   2. Calls DeepSeek with the field label + options + profile context.
- *   3. If DeepSeek returns an exact option match, clicks it and verifies.
- *   4. Falls back to null (never guesses) if the API is unavailable or fails.
+ * Budget: each application gets a shared `aiBudget` object { remaining: 10 }.
+ * Once exhausted, no more DeepSeek calls are made for that application.
  *
- * @param {Page}     page      Playwright page
- * @param {string}   fieldId   react-select input id
- * @param {string}   label     Human-readable field label for the AI prompt
- * @param {object}   profile   Flat profile (toFlat() output)
- * @param {string}   hint      Short context string ("education/school", etc.)
- * @returns {string|null}      Committed value or null
+ * @param {Page}     page
+ * @param {string}   fieldId
+ * @param {string}   label
+ * @param {object}   profile   flat profile
+ * @param {string}   hint
+ * @param {object}   aiBudget  { remaining: number } — shared across all fields
+ * @returns {string|null}
  */
-async function aiPickSelect(page, fieldId, label, profile, hint = '') {
+async function aiPickSelect(page, fieldId, label, profile, hint = '', aiBudget = { remaining: 10 }) {
   if (!fieldId) return null;
+  if (aiBudget.remaining <= 0) {
+    console.log(`AI_DROPDOWN budget exhausted — skipping "${label}"`);
+    return null;
+  }
   try {
     // Open the dropdown with a neutral click/focus so options load.
     const cb = await controlBox(page, fieldId);
@@ -231,7 +267,8 @@ async function aiPickSelect(page, fieldId, label, profile, hint = '') {
       return null;
     }
 
-    console.log(`AI_DROPDOWN: "${label}" — ${options.length} options, asking DeepSeek…`);
+    console.log(`AI_DROPDOWN: "${label}" — ${options.length} options, asking DeepSeek… (budget left: ${aiBudget.remaining})`);
+    aiBudget.remaining--;  // consume 1 from the per-application budget
     const { match, reason } = await resolveDropdown(label, options, profile, hint);
     console.log(`AI_DROPDOWN result: match="${match}" reason="${reason}"`);
 
@@ -349,6 +386,9 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
     status: 'unknown', note: '', qa, submitClicked: false, warnings: [],
   };
   const positioning = role.overrides?.why || profile.positioning;
+  // Per-application DeepSeek budget: max 10 AI calls per application.
+  // Shared across all field handlers so the total never exceeds 10.
+  const aiBudget = { remaining: 10 };
 
   try {
     await page.goto(role.url, { waitUntil: 'domcontentloaded', timeout: 50000 }).catch((e) => console.log('goto warn:', e.message));
@@ -556,12 +596,18 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
       else if (/city and state|what city and state|city, state/.test(lc)) { textVal = profile.location; ans = textVal; }
       else if (/address line 2|apt|suite|unit number/.test(lc)) {
         if (!f.required) continue;
+        // Line 2 not in profile — leave blank for required fields too (no fabrication)
         result.warnings.push('unmapped_required: "' + f.label.slice(0, 70) + '"');
         continue;
       }
-      else if (/address line 1|street address|^address\b|mailing address|home address/.test(lc)) { textVal = profile.addressLine1; ans = textVal; }
-      else if (/^city\b|^city\*|town\/city|city name|^town\b/.test(lc)) { textVal = profile.city; ans = textVal; }
-      else if (/postal\/?zip|zip code|postal code|^zip\b|post code/.test(lc)) { textVal = profile.zip; ans = textVal; }
+      else if (/address line 1|street address|^address\b(?!.*line 2)|mailing address|home address|residential address/.test(lc)) { textVal = profile.addressLine1; ans = textVal; }
+      else if (/^full address|^complete address|^address$/.test(lc)) {
+        textVal = [profile.addressLine1, profile.city, profile.state, profile.zip, profile.country].filter(Boolean).join(', '); ans = textVal;
+      }
+      else if (/^city\b|^city\*|town\/city|city name|^town\b|city of residence/.test(lc)) { textVal = profile.city; ans = textVal; }
+      else if (/^state\b|state\/province|^province\b|^region\b/.test(lc)) { textVal = profile.state; ans = textVal; }
+      else if (/postal\/?zip|zip code|postal code|^zip\b|post code|pin\s*code|pincode/.test(lc)) { textVal = profile.zip; ans = textVal; }
+      else if (/city.{0,5}state|city.{0,5}province/.test(lc)) { textVal = [profile.city, profile.state].filter(Boolean).join(', '); ans = textVal; }
       else if (/^country\*?\s*$|^country\b/.test(lc)) { candidate = countryRe; typeFilter = profile.country; textVal = profile.country; ans = profile.country; }
       else if (/current company|most recent company|company.*work/.test(lc)) { textVal = profile.currentEmployer; ans = textVal; }
       else if (/salary|compensation expectation|expected (pay|comp)|desired.{0,25}(pay|comp)|base compensation/.test(lc)) {
@@ -609,10 +655,10 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
         // AI fallback: if deterministic strategies all failed, ask DeepSeek to
         // pick from the visible options. Only for safe (non-demographic) fields.
         if (!picked && !policy.isDemographic(f.label)) {
-          const aiMatch = await aiPickSelect(page, f.id, f.label, profile, typeFilter || '');
+          const aiMatch = await aiPickSelect(page, f.id, f.label, profile, typeFilter || '', aiBudget);
           if (aiMatch) {
             picked = true; ans = aiMatch;
-            console.log(`AI_DROPDOWN custom field resolved: "${f.label}" → "${aiMatch}"`);
+            console.log(`AI_DROPDOWN custom field resolved: "${f.label}" → "${aiMatch}" (AI budget left: ${aiBudget.remaining})`);
           }
         }
         if (ans && picked) qa.push({ question: f.label, answer: ans });
@@ -675,7 +721,7 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
           // Last resort: DeepSeek sees the visible options.
           console.log('SCHOOL_AI: all 4 queries failed, asking DeepSeek…');
           schoolPicked = await aiPickSelect(page, `school--${i}`, 'School', profile,
-            'education/school — candidate studied at National Institute of Technology Karnataka (NITK) Surathkal');
+            'education/school — candidate studied at National Institute of Technology Karnataka (NITK) Surathkal', aiBudget);
           if (schoolPicked) console.log(`SCHOOL_AI_HIT: "${schoolPicked}"`);
         }
 
@@ -719,7 +765,7 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
         }
         if (r) qa.push({ question: 'Degree', answer: r });
         else {
-          const aiMatch = await aiPickSelect(page, `degree--${i}`, 'Degree', profile, 'education/degree: B.Tech / Bachelor of Technology');
+          const aiMatch = await aiPickSelect(page, `degree--${i}`, 'Degree', profile, 'education/degree: B.Tech / Bachelor of Technology', aiBudget);
           if (aiMatch) {
             console.log(`AI_DROPDOWN degree resolved: "${aiMatch}"`);
             qa.push({ question: 'Degree', answer: aiMatch });
