@@ -24,6 +24,9 @@ const path = require('path');
 const fs = require('fs');
 
 const SHOT_DIR = process.env.SHOT_DIR || path.join(__dirname, '..', '..', 'screenshots');
+// Private, gitignored drop file — never /tmp where other local users can read
+// the one-time code.
+const DEFAULT_CODE_FILE = path.join(__dirname, '..', '..', 'private', 'gh_seccode.txt');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function idSel(id) { return /^\d/.test(id) ? `[id="${id}"]` : `#${id}`; }
@@ -231,7 +234,7 @@ async function isSelect(page, fid) {
  * @param role    { company, title|role_title, url, overrides?: { answers?: [{re, flags?, val}] } }
  * @param policy  answer policy from lib/answers.buildPolicy(profile)
  * @param opts    { dryRun?, beforeSubmit?, codeFile? } — codeFile is the
- *                security-code drop file (default /tmp/gh_seccode.txt)
+ *                security-code drop file (default private/gh_seccode.txt)
  * @returns { company, title, url, status: 'done'|'failed'|'dry_run', note, qa,
  *            submitClicked, warnings: [], shot? }
  */
@@ -370,7 +373,7 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
       // Open-ended/essay prompts get the positioning paragraph BEFORE narrower
       // matchers grab them. Skip URL/title fields and screens handled below.
       const isEssayPrompt = /reasons? (why|you)|why (are |do )?you('| a)?re? (excited|interested)|excited to apply|excited to|how are you using ai|using ai|last ai experiment|describe|tell us|share (a few|why|your)|what (interests|excites|motivat|draws)|why this|why (do you )?(want|interested)|what is your experience with|elaborate|in your own words|cover letter/;
-      if (isEssayPrompt.test(lc) && !/linkedin|github|\bwebsite\b|portfolio|^how did you hear|used .*(before|previously)|experience (is )?with it|have you used|clearance|post-government|restrictions on post|non[\s-]?compete|bound by any|government employee|civilian or military/.test(lc)) {
+      if (profile.positioning && isEssayPrompt.test(lc) && !/linkedin|github|\bwebsite\b|portfolio|^how did you hear|used .*(before|previously)|experience (is )?with it|have you used|clearance|post-government|restrictions on post|non[\s-]?compete|bound by any|government employee|civilian or military/.test(lc)) {
         textVal = positioning; ans = positioning;
       }
       else if (/linkedin/.test(lc)) { textVal = profile.linkedin; ans = profile.linkedin; }
@@ -412,10 +415,13 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
         typeFilter = sponsor ? 'Yes' : 'No'; ans = sponsor ? 'Yes' : 'No';
       }
       else if (/how did you hear|how.*hear about|how did you (first )?learn about|first learn about|learn about .* as an employer|where did you (hear|learn)/.test(lc)) {
+        if (!profile.howHeard) { result.warnings.push('unmapped_required: "' + f.label.slice(0, 70) + '"'); continue; }
         candidate = new RegExp(escapeRe(profile.howHeard), 'i'); typeFilter = profile.howHeard; textVal = profile.howHeard; ans = profile.howHeard;
       }
+      // Legal/consent/acknowledgement declarations are NEVER auto-accepted.
       else if (/gdpr|consent|disclosure|acknowledge|i agree|privacy|i have read|i confirm/.test(lc) && !/restrictive (agreement|covenant)|non[\s-]?compete|non[\s-]?solicit|bound by any|subject to any.*agreement/.test(lc)) {
-        candidate = /yes|agree|acknowledge|consent|i have read|confirm|accept/i; ans = 'Acknowledged';
+        result.warnings.push('legal_declaration_needs_review: "' + f.label.slice(0, 70) + '"');
+        continue;
       }
       else if (/visa status|current visa/.test(lc)) { textVal = profile.sponsorshipExplain; ans = textVal; candidate = /visa/i; }
       else if (/\brefer|do you know (anyone|someone)|know.*current.*employee/.test(lc)) { candidate = /^No\b/i; typeFilter = 'No'; textVal = 'No'; ans = 'No'; }
@@ -434,16 +440,28 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
       }
       else if (/(current|recent|present|most recent)[\w\s]{0,20}employer|employer name|name of.*employer|who is your.*employer/.test(lc)) { textVal = profile.currentEmployer; ans = textVal; }
       else if (/(current|recent|present|more recent|most recent)[\w\s]{0,20}(job )?title|present (job )?title|your (job )?title|current role\b/.test(lc)) { textVal = profile.currentTitle; ans = textVal; }
-      else if (/at least.*years|do you have.*years/.test(lc)) { candidate = /^Yes/i; typeFilter = 'Yes'; ans = 'Yes'; }
-      else if (/how many years|years of.*experience|years of related/.test(lc)) { textVal = profile.yoe; ans = profile.yoe; candidate = profile.yoe ? new RegExp('\\b' + escapeRe(profile.yoe) + '\\b') : null; }
-      else if (/familiar|how.*familiar|comfort/.test(lc)) { candidate = /somewhat|familiar|moderate|intermediate|some|^yes|comfortable/i; textVal = 'Familiar'; ans = 'Familiar'; }
-      // Spoken languages — scoped to "speak" phrasing so it never hijacks
-      // "which programming languages" questions.
+      // Experience threshold checks must be answered from verified YOE only,
+      // never auto-"Yes" for an unstated threshold.
+      else if (/at least.*years|do you have.*years|how many years|years of.*experience|years of related/.test(lc)) {
+        if (!profile.yoe) { result.warnings.push('unmapped_required: "' + f.label.slice(0, 70) + '"'); continue; }
+        textVal = profile.yoe; ans = profile.yoe; candidate = new RegExp('\\b' + escapeRe(profile.yoe) + '\\b', 'i');
+      }
+      // Self-assessed familiarity is not in the verified profile — flag it.
+      else if (/familiar|how.*familiar|comfort/.test(lc)) {
+        result.warnings.push('unmapped_required: "' + f.label.slice(0, 70) + '"');
+        continue;
+      }
+      // Spoken languages are not asserted in the profile — flag it.
       else if (/language.{0,20}(do you |you )?speak|which (spoken )?language|spoken language|what language.{0,15}speak/.test(lc) && !/programming|coding|code\b|technical/.test(lc)) {
-        candidate = /^english/i; typeFilter = 'English'; textVal = 'English'; ans = 'English';
+        result.warnings.push('unmapped_required: "' + f.label.slice(0, 70) + '"');
+        continue;
       }
       else if (/city and state|what city and state|city, state/.test(lc)) { textVal = profile.location; ans = textVal; }
-      else if (/address line 2|apt|suite|unit number/.test(lc)) { if (!f.required) continue; textVal = 'N/A'; ans = 'N/A'; }
+      else if (/address line 2|apt|suite|unit number/.test(lc)) {
+        if (!f.required) continue;
+        result.warnings.push('unmapped_required: "' + f.label.slice(0, 70) + '"');
+        continue;
+      }
       else if (/address line 1|street address|^address\b|mailing address|home address/.test(lc)) { textVal = profile.addressLine1; ans = textVal; }
       else if (/^city\b|^city\*|town\/city|city name|^town\b/.test(lc)) { textVal = profile.city; ans = textVal; }
       else if (/postal\/?zip|zip code|postal code|^zip\b|post code/.test(lc)) { textVal = profile.zip; ans = textVal; }
@@ -471,12 +489,15 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
         const yes = profile.willingToRelocate;
         candidate = yes ? /^Yes|within commuting|^N\/?A/i : /^No\b/i; typeFilter = yes ? 'Yes' : 'No'; textVal = yes ? 'Yes' : 'No'; ans = textVal;
       }
-      else if (/proud of|describe a.*project|tell us about|why.*interested|why.*work|why.*join|excites you|excite.*about|interests you|what (interests|excites|motivat)|describe your experience|what is your experience|cover|motivat|relevant experience/.test(lc)) {
+      else if (profile.positioning && /proud of|describe a.*project|tell us about|why.*interested|why.*work|why.*join|excites you|excite.*about|interests you|what (interests|excites|motivat)|describe your experience|what is your experience|cover|motivat|relevant experience/.test(lc)) {
         textVal = positioning; ans = positioning;
       }
-      else if (f.tag === 'TEXTAREA' && f.required) { textVal = positioning; ans = positioning; }
-      else if (f.required) { textVal = positioning; ans = positioning; candidate = /^Yes/i; typeFilter = 'Yes'; }
-      else continue;
+      // No generic "Yes" / positioning fallback for unmapped required fields.
+      // The pre-submit gate sees the warning and flags Needs Review.
+      else {
+        if (f.required) result.warnings.push('unmapped_required: "' + f.label.slice(0, 70) + '"');
+        continue;
+      }
 
       const selectField = await isSelect(page, f.id);
       if (selectField) {
@@ -488,20 +509,10 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
           const rno = await robustPickSelect(page, f.id, /^No\b|^None\b|I do not|no,? |not applicable|^n\/a/i, { type: 'No' });
           if (rno) { picked = true; ans = rno; }
         }
-        if (!picked && typeFilter !== 'No') {
-          const r2 = await robustPickSelect(page, f.id, /^yes\b/i, { type: 'Yes' });
-          if (r2) ans = r2;
-          else {
-            // Generic fallback: any sensible option that does NOT assert a
-            // dangerous claim (unrestricted auth, prior employment, etc.).
-            const r3 = await robustPickSelect(page, f.id, /^(?!.*(prefer not|decline|don't wish|^no\b|^0\b|none|n\/a|any employer|citizen|permanent resident|green card|do not require|without sponsor|interviewed|worked (here|at|for) )).+/i);
-            if (r3) ans = r3;
-          }
-        }
-        if (ans) qa.push({ question: f.label, answer: ans });
+        if (ans && picked) qa.push({ question: f.label, answer: ans });
         else result.warnings.push('select_pick_failed: ' + f.label.slice(0, 70));
       } else {
-        let v = textVal || (candidate ? 'Yes' : '');
+        let v = textVal || '';
         if (v) {
           await ghFill(page, f.id, v);
           const committed = await page.evaluate((id) => { const e = document.getElementById(id); return e ? e.value : ''; }, f.id);
@@ -641,6 +652,15 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
       return result;
     }
 
+    // Pre-submit validation gate: never click Submit with an unanswered /
+    // unverified field. Leave the fence UNSET so the role stays claimable and
+    // is flagged Needs Review for the human applicant.
+    if (!opts.prep) {
+      const { applyGate } = require('./gate');
+      applyGate(result);
+      if (result.status === 'needs_review') return result;
+    }
+
     // Pre-submit fence hook (markSubmitted). If it throws, do NOT click.
     if (opts.beforeSubmit) {
       try { await opts.beforeSubmit(result); }
@@ -705,7 +725,8 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
     if (secCode) {
       // Email-verification gate: Greenhouse emailed a code to the applicant.
       // Poll the drop file — the user (or an outer tool) writes the code there.
-      const CODE_FILE = opts.codeFile || process.env.GH_CODE_FILE || '/tmp/gh_seccode.txt';
+      const CODE_FILE = opts.codeFile || process.env.GH_CODE_FILE || DEFAULT_CODE_FILE;
+      fs.mkdirSync(path.dirname(CODE_FILE), { recursive: true });
       try { fs.unlinkSync(CODE_FILE); } catch { /* absent is fine */ }
       console.log(`SECURITY_CODE_REQUIRED — check ${profile.email} for the code and write it to ${CODE_FILE} (polling up to 360s)`);
       let code = null;

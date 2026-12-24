@@ -129,6 +129,25 @@ async function reportOutcome({ jobId, claimToken, role, r, dryRun }) {
     console.log(`${r.status === 'prep' ? 'PREP' : 'DRY_RUN'}: ${role.company} — ${role.role_title} (${r.note})${warn}`);
     return false;
   }
+  if (r.status === 'needs_review') {
+    // Gate blocked an unanswered/unverified field. No fence was set
+    // (submitted_at stays NULL), so the row stays claimable and is retried
+    // on the next run — flagged Needs Review for the human applicant.
+    const reasons = (r.gateReasons || []).join('; ');
+    try {
+      await api.reportResult({
+        jobId, claimToken, status: 'failed',
+        error: ('needs_review:' + reasons).slice(0, 500),
+        submitted: false,
+        skipClass: 'transient',
+      });
+      console.error(`NEEDS REVIEW (retryable, no submit): ${role.company} — ${role.role_title}: ${reasons}`);
+    } catch (e) {
+      console.error(`RECORD FAILED for needs_review ${role.company} — ${role.role_title}: ${e.message}`);
+      return true;
+    }
+    return false;
+  }
   if (r.status === 'done') {
     try {
       await api.reportResult({

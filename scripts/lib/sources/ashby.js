@@ -1,0 +1,30 @@
+// Ashby posting API source: https://api.ashbyhq.com/posting-api/job-board/{slug}
+
+'use strict';
+
+const { fetchJson } = require('../fetch');
+
+async function fetchAshby(slug) {
+  const url = 'https://api.ashbyhq.com/posting-api/job-board/' + encodeURIComponent(slug);
+  const r = await fetchJson(url, { timeoutMs: 20000 });
+  if (!r.ok) return { source: 'ashby', slug, jobs: [], error: r.error };
+  const data = r.data || {};
+  const companyName = data?.jobs?.[0]?.organizationName || slug.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  const jobs = [];
+  for (const j of data.jobs || []) {
+    if (!j.isListed) continue;
+    jobs.push({
+      company: companyName,
+      role_title: j.title || '',
+      role_url: j.jobUrl || `https://jobs.ashbyhq.com/${slug}/${j.id}`,
+      ats: 'ashby',
+      source: 'ashby',
+      location: j.location || '',
+      raw_location: j.address?.postalAddress?.addressCountry || j.location || '',
+      description: j.description || '',
+    });
+  }
+  return { source: 'ashby', slug, jobs };
+}
+
+module.exports = { fetchAshby };

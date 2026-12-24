@@ -1,9 +1,16 @@
 {
   "$comment": "Scout configuration. Edit freely: 'ashby' entries are jobs.ashbyhq.com board slugs, 'greenhouse' entries are boards-api.greenhouse.io board tokens (slug -> display name). Filters are case-insensitive regex strings applied to role titles; a title must match 'relevant' and not match 'disqualify'. Set usOnly=false to keep non-US roles.",
   "filters": {
-    "relevant": "\\b(software engineer|swe|backend|infra(?:structure)?|platform|sre|site reliability|distributed systems|systems engineering|systems software|database|search|retrieval|devops|deployed|fullstack|full[- ]stack|reliability engineering|data engineer|storage engineer|network engineer|production engineer|applied ai|machine learning|ml engineer|ml infra(?:structure)?|ai engineer|ai infra(?:structure)?|build engineer|cloud engineer|ml platform|ai platform|api engineer|inference|product engineer|forward deployed|deployed engineer)\\b",
-    "disqualify": "\\b(senior|staff|principal|distinguished|fellow|director|manager|lead|head of|vp|chief|architect|intern(?:s|ship)?|co-?op|new[- ]?grad|university grad|early[- ]?career|associate engineer|apprentice|sales|recruiter|product manager|test engineer|qa engineer|sdet|quality assurance|marketing|customer success|sdr|operations lead|support engineer|legal|finance|accounting|human resources|it admin|mobile|ios|android|hardware|analyst|specialist|frontend engineer|front[- ]?end|design engineer|brand engineer|ui engineer|ux engineer|gtm|physical security|research scientist|technical recruiter|talent|community|content|technical writer|security engineer|designer)\\b",
-    "usOnly": true
+    // Target roles (<1 year experience): SDE 1, Software Engineer, Java
+    // Developer, Backend Developer, Full Stack Developer, Automation Engineer /
+    // QA Automation, AI Automation Engineer, Junior AI Engineer,
+    // Software Development Engineer. Entry-level / junior / intern / associate
+    // roles are WANTED — do not disqualify them here; the matcher handles
+    // seniority. usOnly=false so Indian and international roles are kept;
+    // location eligibility is decided by scripts/lib/location.js.
+    "relevant": "\\b(software engineer|swe|sde|software development engineer|java developer|backend(?:[- ]?(?:engineer|developer))?|full.?stack(?:[- ]?(?:engineer|developer))?|automation engineer|qa automation|sdet|quality assurance|ai automation engineer|junior ai engineer|ai engineer|machine learning engineer|ml engineer|backend developer|full stack developer|frontend engineer|product engineer|api engineer|devops engineer|cloud engineer|site reliability|sre|data engineer|test automation|automation testing)\\b",
+    "disqualify": "\\b(senior|staff|principal|distinguished|fellow|director|manager|lead|head of|vp|chief|architect|engineering manager|team lead|tech lead|sales|recruiter|product manager|marketing|customer success|sdr|operations lead|legal|finance|accounting|human resources|it admin|hardware|research scientist|technical recruiter|designer)\\b",
+    "usOnly": false
   },
   "ashby": [
     "baseten", "modal", "langchain", "lambda", "fireworks-ai", "together-ai", "runway-ml",

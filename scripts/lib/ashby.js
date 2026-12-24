@@ -303,7 +303,9 @@ async function applyAshbyRole(page, role, policy, opts = {}) {
       const isSourceQ = policy.isSourceQuestion(rawLab);
       let value = null;
       if (ov) value = ov.val;
-      else if (isDatePicker) value = policy.textAnswer(rawLab, { isDatePicker: true }) || startDateFourWeeksOut();
+      // Never guess a start date for a date picker — without a profile value
+      // the field stays blank and the pre-submit gate flags Needs Review.
+      else if (isDatePicker) value = policy.textAnswer(rawLab, { isDatePicker: true });
       else value = policy.textAnswer(rawLab);
       if (!value) {
         result.warnings.push('idless_blank: "' + rawLab.slice(0, 80) + '"');
@@ -573,6 +575,15 @@ async function applyAshbyRole(page, role, policy, opts = {}) {
       result.note = 'dry_run_no_submit';
       console.log('DRY_RUN — form filled, NOT submitting. screenshot:', shotPath);
       return result;
+    }
+
+    // Pre-submit validation gate: never click Submit with an unanswered /
+    // unverified field. Leave the fence UNSET so the role stays claimable and
+    // is flagged Needs Review for the human applicant.
+    if (!opts.prep) {
+      const { applyGate } = require('./gate');
+      applyGate(result);
+      if (result.status === 'needs_review') return result;
     }
 
     // Pre-submit fence hook (markSubmitted). If it throws, do NOT click.

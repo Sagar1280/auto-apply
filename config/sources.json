@@ -1,0 +1,15 @@
+{
+  "$comment": "Job-discovery source configuration. Each source is a legitimate public API/feed. No scraping, no CAPTCHA/anti-bot bypass. Rate limits respected per source.",
+  "sources": {
+    "ashby": { "enabled": true, "boards": [], "note": "Populated at runtime from config/boards.json" },
+    "greenhouse": { "enabled": true, "boards": {}, "note": "Populated at runtime from config/boards.json" },
+    "lever": { "enabled": true, "boards": ["indusindbank","zomato","swiggy","flipkart","phonepe","razorpay","freshworks","zerodha","postman","hasura","browserstack","wingify","clevertap","moengage","gupshup","jio-platforms","tcs","infosys","wipro","hcltech","tech-mahindra","ltimindtree","microsoft","google","amazon","adobe","salesforce","atlassian","notion","linear","vercel","netlify","stripe","shopify","github","gitlab","figma","canva","dropbox","airbnb","uber","lyft","netflix","spotify","twilio","sendgrid","mongodb","redis","elastic","confluent","databricks","snowflake","hashicorp","hashicorp","terraform","docker","kubernetes","openshift","redhat","canonical","suse","suse","sles"], "note": "Lever public postings API boards" },
+    "remoteok": { "enabled": true },
+    "remotive": { "enabled": true, "categories": ["software-dev","javascript","java","devops-ops","qa-engineering","product-design"] },
+    "jobicy": { "enabled": true, "keywords": ["software engineer","java developer","backend developer","full stack developer","automation engineer","ai engineer"] },
+    "weworkremotely": { "enabled": true },
+    "career_pages": { "enabled": true, "feeds": [] }
+  },
+  "rate_limit_ms": 1200,
+  "request_timeout_ms": 20000
+}

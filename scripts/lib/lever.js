@@ -274,6 +274,15 @@ async function applyLeverRole(page, role, policy, opts = {}) {
       return result;
     }
 
+    // Pre-submit validation gate: never click Submit with an unanswered /
+    // unverified field. Leave the fence UNSET so the role stays claimable and
+    // is flagged Needs Review for the human applicant.
+    if (!opts.prep) {
+      const { applyGate } = require('./gate');
+      applyGate(result);
+      if (result.status === 'needs_review') return result;
+    }
+
     // Pre-submit fence hook.
     if (opts.beforeSubmit) {
       try { await opts.beforeSubmit(result); }

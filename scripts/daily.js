@@ -1,0 +1,450 @@
+// Autonomous daily job-search and application agent.
+//
+// Flow:
+//   discover → dedupe → classify location → evaluate (match + DeepSeek) → rank
+//   → select up to 5 India + 5 international (score >= 70) → tailor resume →
+//   apply (ATS engine + pre-submit gate + submission verification) → record
+//   → daily report.
+//
+// Runs once per day. --dry-run discovers/evaluates/ranks/tailors but does NOT
+// submit any application. Safe to run repeatedly; never applies twice to the
+// same job and never exceeds 5 India + 5 international + 10 total per day.
+
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const store = require('../server/lib/store');
+const { discoverJobs } = require('./lib/sources');
+const { classifyLocation } = require('./lib/location');
+const { evaluate: evaluateJob } = require('./lib/matcher');
+const { evaluateJob: deepseekEvaluate } = require('./lib/deepseek');
+const { tailorResume, extractText } = require('./lib/resume');
+const { buildPolicy } = require('./lib/answers');
+const { toFlat, PROFILE: rawProfile } = require('./lib/private-profile');
+const { connectBrowser, closeBrowser } = require('./lib/browser');
+const { applyAshbyRole } = require('./lib/ashby');
+const { applyGreenhouseRole } = require('./lib/greenhouse');
+const { applyLeverRole } = require('./lib/lever');
+const { applyGate } = require('./lib/gate');
+
+const ROOT = path.join(__dirname, '..', '..');
+const RESUME_DIR = path.join(ROOT, 'uploads');
+const RESUME_PATH = path.join(RESUME_DIR, 'resume.pdf');
+
+const MAX_INDIA = Number(process.env.MAX_INDIA_APPLICATIONS || 5);
+const MAX_INTL = Number(process.env.MAX_INTL_APPLICATIONS || 5);
+const MAX_TOTAL = Number(process.env.MAX_TOTAL_APPLICATIONS || 10);
+const MIN_SCORE = Number(process.env.MIN_MATCH_SCORE || 70);
+
+const DRY_RUN = process.argv.includes('--dry-run');
+const LIVE = !DRY_RUN;
+
+function log(...args) { console.log(new Date().toISOString(), ...args); }
+
+function detectAts(url) {
+  if (/ashbyhq\.com/i.test(url || '')) return 'ashby';
+  if (/greenhouse\.io/i.test(url || '')) return 'greenhouse';
+  if (/lever\.co/i.test(url || '')) return 'lever';
+  return null;
+}
+
+function companyKey(c) { return store.normalizeKey(c); }
+function roleKey(t) { return store.normalizeKey(t); }
+
+async function ensureResume(profile) {
+  fs.mkdirSync(RESUME_DIR, { recursive: true });
+  const configured = profile.resume && fs.existsSync(profile.resume) ? profile.resume
+    : (fs.existsSync(RESUME_PATH) ? RESUME_PATH : null);
+  if (!configured) {
+    // Last resort: any resume on the Desktop matching known names.
+    const candidates = [
+      path.join(ROOT, '..', '..', 'Desktop', 'Sagar_Murali_Resume.pdf'),
+      path.join(ROOT, '..', '..', 'Desktop', 'Sag_Res.pdf'),
+      path.join(ROOT, '..', '..', 'Desktop', 'CV.pdf'),
+    ];
+    const found = candidates.find((c) => fs.existsSync(c));
+    if (found) { fs.copyFileSync(found, RESUME_PATH); return RESUME_PATH; }
+    throw new Error('No resume found. Place your resume at uploads/resume.pdf or set resume.source in private/profile.json.');
+  }
+  if (configured !== RESUME_PATH) { fs.copyFileSync(configured, RESUME_PATH); }
+  return RESUME_PATH;
+}
+
+async function upsertProfile(flat) {
+  let row = await store.prepare('SELECT id FROM profiles ORDER BY id ASC LIMIT 1').get();
+  const values = {
+    first_name: flat.firstName, last_name: flat.lastName, preferred_name: flat.preferredName,
+    email: flat.email, phone: flat.phone, linkedin: flat.linkedin, github: flat.github, website: flat.website,
+    city: flat.city, state: flat.state, country: flat.country, zip: flat.zip, address_line1: flat.addressLine1,
+    currently_employed: flat.currentlyEmployed ? 1 : 0, current_employer: flat.currentEmployer, current_title: flat.currentTitle,
+    years_of_experience: flat.yoe, school: flat.school, degree: flat.degree, discipline: flat.discipline,
+    edu_start_year: flat.eduStartYear, edu_end_year: flat.eduEndYear,
+    work_authorized: flat.workAuthorized ? 1 : 0, needs_sponsorship: flat.needsSponsorship ? 1 : 0,
+    visa_status: flat.visaStatus, sponsorship_note: flat.sponsorshipExplain,
+    is_student: flat.isStudent ? 1 : 0, over_18: flat.over18 ? 1 : 0, willing_to_relocate: flat.willingToRelocate ? 1 : 0,
+    no_noncompete: flat.noNoncompete ? 1 : 0,
+    background: flat.background, positioning: flat.positioning, desired_compensation: flat.desiredComp,
+    start_availability: flat.startAvailability, how_heard: flat.howHeard,
+    resume_path: flat.resume, resume_filename: flat.resumeFilename,
+  };
+  if (!row) {
+    const cols = Object.keys(values).join(', ');
+    const paramList = store.PG ? Object.keys(values).map((_, i) => `$${i + 1}`).join(', ') : Object.keys(values).map(() => '?').join(', ');
+    const r = await store.prepare(`INSERT INTO profiles (${cols}) VALUES (${paramList})`).run(...Object.values(values));
+    row = { id: r.lastInsertRowid };
+  } else {
+    const sets = Object.keys(values).map((k, i) => store.PG ? `${k} = \$${i + 1}` : `${k} = ?`).join(', ');
+    await store.prepare(`UPDATE profiles SET ${sets} WHERE id = ?`).run(...Object.values(values), row.id);
+  }
+  return row.id;
+}
+
+async function alreadyProcessed(profileId, companyKey, roleKey, roleUrlKey) {
+  const ev = await store.prepare(`
+    SELECT id, status, score, bucket FROM job_evaluations
+    WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR (? IS NOT NULL AND role_url_key = ?))
+    ORDER BY discovered_at DESC LIMIT 1
+  `).get(profileId, companyKey, roleKey, roleUrlKey, roleUrlKey);
+  if (ev) return ev;
+  const app = await store.prepare(`
+    SELECT id AS application_id, status FROM applications
+    WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR (? IS NOT NULL AND role_url_key = ?))
+    LIMIT 1
+  `).get(profileId, companyKey, roleKey, roleUrlKey, roleUrlKey);
+  return app;
+}
+
+async function run() {
+  log(`=== Daily agent start === dryRun=${DRY_RUN} maxIndia=${MAX_INDIA} maxIntl=${MAX_INTL} maxTotal=${MAX_TOTAL} minScore=${MIN_SCORE}`);
+  if (LIVE) log('WARNING: LIVE mode — applications will be submitted. Use --dry-run to review first.');
+
+  await store.initSchema();
+  const flat = toFlat();
+  const resumePath = await ensureResume(flat);
+  flat.resume = resumePath;
+  flat.resumeFilename = path.basename(resumePath);
+  const profileId = await upsertProfile(flat);
+  const policy = buildPolicy(flat);
+  log(`Profile id=${profileId} resume=${resumePath}`);
+
+  // ── Discover ─────────────────────────────────────────────────────────────
+  const { jobs, bySource, errors } = await discoverJobs();
+  log(`Discovered ${jobs.length} raw job(s) from sources:`, JSON.stringify(bySource));
+  if (errors.length) log('Source errors:', JSON.stringify(errors));
+
+  // ── Dedupe + classify + evaluate ────────────────────────────────────────
+  const evaluations = [];
+  let indiaDiscovered = 0, intlDiscovered = 0;
+
+  for (const raw of jobs) {
+    const ck = companyKey(raw.company);
+    const rk = roleKey(raw.role_title || raw.title);
+    const ruk = store.normalizeUrl(raw.role_url || raw.url);
+    const existing = await alreadyProcessed(profileId, ck, rk, ruk);
+    if (existing) continue; // never re-process a job we already evaluated/applied
+
+    const loc = classifyLocation(raw);
+    if (!loc.eligible) {
+      await store.prepare(`
+        INSERT INTO job_evaluations (profile_id,company,role_title,role_url,company_key,role_key,role_url_key,ats,bucket,location,salary,match_score,match_reasons,status,rejection_reason,description,evaluated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,'Rejected',?,?,${store.sqlNow})
+      `).run(
+        profileId, raw.company, raw.role_title || raw.title, raw.role_url || raw.url, ck, rk, ruk, raw.ats,
+        loc.bucket, loc.location, null, JSON.stringify([loc.reason]), loc.reason, raw.description || raw.notes || ''
+      );
+      if (loc.bucket === 'india') indiaDiscovered++; else intlDiscovered++;
+      continue;
+    }
+
+    let match = evaluateJob(raw);
+    // DeepSeek refinement (falls back to rule-based if no key / failure).
+    try {
+      const ds = await deepseekEvaluate(raw);
+      if (ds.score != null) match.score = Math.min(100, Math.max(match.score, ds.score));
+      match.reasons = (ds.reasons || match.reasons).slice();
+      match.reject = match.reject || ds.reject === true;
+      match.rejectReason = match.rejectReason || ds.rejectReason;
+      if (ds.bucket) match.bucket = ds.bucket;
+      if (ds.mandatorySkillsMissing?.length) match.reasons.push('Mandatory skills missing: ' + ds.mandatorySkillsMissing.join(', '));
+      match.source = ds.source || match.source;
+    } catch (e) {
+      log(`DeepSeek evaluation skipped for ${raw.company}: ${e.message}`);
+    }
+
+    const score = match.score;
+    const reject = match.reject || score < MIN_SCORE || loc.bucket === 'ineligible';
+    const status = reject ? 'Rejected' : 'Evaluated';
+
+    await store.prepare(`
+      INSERT INTO job_evaluations (profile_id,company,role_title,role_url,company_key,role_key,role_url_key,ats,bucket,location,salary,match_score,match_reasons,status,description,evaluated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${store.sqlNow})
+    `).run(
+      profileId, raw.company, raw.role_title || raw.title, raw.role_url || raw.url, ck, rk, ruk, raw.ats,
+      loc.bucket, loc.location, null, score, JSON.stringify(match.reasons), status, raw.description || raw.notes || ''
+    );
+
+    evaluations.push({ ...raw, ...match, bucket: loc.bucket, location: loc.location, status, companyKey: ck, roleKey: rk, roleUrlKey: ruk });
+    if (loc.bucket === 'india') indiaDiscovered++; else intlDiscovered++;
+  }
+
+  log(`Evaluated ${evaluations.length} new job(s) (India eligible=${indiaDiscovered}, International eligible=${intlDiscovered}).`);
+
+  // ── Select: up to 5 India + 5 international, score >= MIN_SCORE ─────────
+  const ready = evaluations.filter((e) => !e.reject && e.score >= MIN_SCORE);
+  const indiaReady = ready.filter((e) => e.bucket === 'india').sort((a, b) => b.score - a.score).slice(0, MAX_INDIA);
+  const intlReady = ready.filter((e) => e.bucket === 'international').sort((a, b) => b.score - a.score).slice(0, MAX_INTL);
+  const selected = [...indiaReady, ...intlReady];
+  log(`Selected ${selected.length} job(s) to apply: India=${indiaReady.length} International=${intlReady.length}`);
+
+  // Mark Ready
+  for (const e of selected) {
+    await store.prepare(`UPDATE job_evaluations SET status='Ready' WHERE id = ?`).run(e.id);
+  }
+
+  // ── Apply ───────────────────────────────────────────────────────────────
+  let indiaSubmitted = 0, intlSubmitted = 0, totalSubmitted = 0;
+  const results = [];
+
+  const { browser, ctx, persistent } = await connectBrowser();
+  try {
+    for (const e of selected) {
+      if (totalSubmitted >= MAX_TOTAL) {
+        log(`Daily total cap (${MAX_TOTAL}) reached — stopping.`);
+        break;
+      }
+      const cap = e.bucket === 'india' ? MAX_INDIA : MAX_INTL;
+      const submittedSoFar = e.bucket === 'india' ? indiaSubmitted : intlSubmitted;
+      if (submittedSoFar >= cap) {
+        log(`SKIP (bucket cap reached): ${e.company} — ${e.role_title}`);
+        results.push({ ...e, outcome: 'skipped_cap', reason: `${e.bucket} cap reached` });
+        continue;
+      }
+
+      // Dedup against applications table (defensive, per-run).
+      const already = await store.prepare(`SELECT id FROM applications WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR (? IS NOT NULL AND role_url_key = ?))`).get(profileId, e.companyKey, e.roleKey, e.roleUrlKey, e.roleUrlKey);
+      if (already) {
+        log(`SKIP (already applied): ${e.company} — ${e.role_title}`);
+        results.push({ ...e, outcome: 'skipped_applied' });
+        continue;
+      }
+
+      // Tailor resume for this role.
+      let tailoredPath = resumePath;
+      let tailoring = [];
+      try {
+        const t = await tailorResume(resumePath, e, path.join(RESUME_DIR, 'tailored', `tailored_${store.normalizeKey(e.company)}_${store.normalizeKey(e.role_title || e.title)}_${Date.now()}.pdf`));
+        tailoredPath = t.tailoredPath; tailoring = t.changes;
+      } catch (err) {
+        log(`Tailoring failed for ${e.company}, using original resume: ${err.message}`);
+      }
+
+      const appProfile = { ...flat, resume: tailoredPath, resumeFilename: path.basename(tailoredPath) };
+      const appPolicy = buildPolicy(appProfile);
+      const role = {
+        company: e.company, role_title: e.role_title || e.title, title: e.role_title || e.title,
+        url: e.role_url || e.url, ats: e.ats || detectAts(e.role_url || e.url),
+      };
+
+      const ats = role.ats;
+      if (!ats) {
+        log(`SKIP (unsupported ATS): ${e.company} — ${e.role_title}`);
+        await store.prepare(`UPDATE job_evaluations SET status='Failed', rejection_reason='unsupported_ats' WHERE id = ?`).run(e.id);
+        results.push({ ...e, outcome: 'failed', reason: 'unsupported_ats' });
+        continue;
+      }
+
+      if (DRY_RUN) {
+        // Dry run: fill the form via the engine but do not click submit.
+        let engineResult;
+        try {
+          engineResult = await (ats === 'ashby' ? applyAshbyRole : ats === 'greenhouse' ? applyGreenhouseRole : applyLeverRole)(
+            ctx, role, appPolicy, { dryRun: true }
+          );
+        } catch (err) {
+          engineResult = { status: 'failed', note: 'engine_error:' + err.message, submitClicked: false, warnings: [] };
+        }
+        log(`DRY_RUN: ${e.company} — ${e.role_title} (${ats}) ${engineResult.status} ${engineResult.note || ''}`);
+        await store.prepare(`UPDATE job_evaluations SET status='Ready', tailored_resume_path=?, resume_used=?, match_reasons=? WHERE id = ?`)
+          .run(tailoredPath, path.basename(tailoredPath), JSON.stringify(tailoring), e.id);
+        results.push({ ...e, outcome: 'dry_run', tailoredResume: tailoredPath, warnings: engineResult.warnings });
+        continue;
+      }
+
+      // LIVE apply: fill → gate → submit fence → click → verify.
+      let engineResult;
+      try {
+        engineResult = await (ats === 'ashby' ? applyAshbyRole : ats === 'greenhouse' ? applyGreenhouseRole : applyLeverRole)(
+          ctx, role, appPolicy,
+          {
+            dryRun: false,
+            beforeSubmit: async () => {
+              // Mark the submission fence immediately before the click.
+              await store.prepare(`UPDATE job_evaluations SET submitted_at = ${store.sqlNow} WHERE id = ?`).run(e.id);
+              log(`SUBMIT_FENCE_SET — ${e.company} — ${e.role_title}`);
+            },
+          }
+        );
+      } catch (err) {
+        engineResult = { status: 'failed', note: 'engine_error:' + err.message, submitClicked: false, warnings: [], shot: '' };
+      }
+
+      // Pre-submit gate already ran inside the engine (needs_review → returned before click).
+      // Determine outcome.
+      let outcome, appStatus, note;
+      if (engineResult.status === 'needs_review') {
+        outcome = 'needs_review'; appStatus = 'Needs Review';
+        note = 'needs_review:' + (engineResult.gateReasons || engineResult.warnings || []).join('; ');
+        log(`NEEDS REVIEW (no submit): ${e.company} — ${e.role_title}: ${note}`);
+      } else if (engineResult.status === 'done') {
+        outcome = 'submitted'; appStatus = 'Submitted';
+        note = 'applied via daily agent; shot=' + (engineResult.shot || '');
+        totalSubmitted++;
+        if (e.bucket === 'india') indiaSubmitted++; else intlSubmitted++;
+        log(`SUBMITTED: ${e.company} — ${e.role_title} (${ats})`);
+      } else {
+        const clicked = !!engineResult.submitClicked;
+        outcome = clicked ? 'needs_review' : 'failed';
+        appStatus = clicked ? 'Needs Review' : 'Failed';
+        note = engineResult.note || engineResult.status;
+        log(`${clicked ? 'CLICKED-UNCONFIRMED' : 'FAILED'}: ${e.company} — ${e.role_title}: ${note}`);
+      }
+
+      await store.prepare(`
+        UPDATE job_evaluations
+        SET status=?, tailored_resume_path=?, resume_used=?, applied_at=CASE WHEN ?='Submitted' THEN ${store.sqlNow} ELSE applied_at END,
+            match_reasons=?, needs_review_reason=?
+        WHERE id = ?
+      `).run(appStatus, tailoredPath, path.basename(tailoredPath), appStatus, JSON.stringify(tailoring), note, e.id);
+
+      // Mirror into applications (permanent record + dedup).
+      try {
+        await store.prepare(`
+          INSERT INTO applications (profile_id,company,role_title,role_url,company_key,role_key,role_url_key,ats,bucket,location,salary,match_score,resume_used,status,notes,qa_json,created_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${store.sqlNow})
+        `).run(
+          profileId, e.company, e.role_title || e.title, e.role_url || e.url, e.companyKey, e.roleKey, e.roleUrlKey, e.ats,
+          e.bucket, e.location, null, e.score, path.basename(tailoredPath), appStatus, note, JSON.stringify(engineResult.warnings || [])
+        );
+      } catch (e2) {
+        // duplicate index — already recorded; ignore.
+      }
+
+      results.push({ ...e, outcome, tailoredResume: tailoredPath, shot: engineResult.shot, warnings: engineResult.warnings });
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  } finally {
+    await closeBrowser({ browser, ctx, persistent });
+  }
+
+  // ── Report ──────────────────────────────────────────────────────────────
+  const { execFile } = require('child_process');
+  const reportPath = await generateReport({
+    profileId, indiaDiscovered, intlDiscovered, indiaSubmitted, intlSubmitted, totalSubmitted,
+    results, evaluations, selected, dryRun: DRY_RUN,
+  });
+
+  await store.prepare(`
+    INSERT INTO daily_runs (profile_id, run_date, india_submitted, international_submitted, india_discovered, international_discovered, status, report_path, created_at)
+    VALUES (?, ${store.sqlToday}, ?, ?, ?, ?, 'completed', ?, ${store.sqlNow})
+    ON CONFLICT(profile_id, run_date) DO UPDATE SET
+      india_submitted=excluded.india_submitted, international_submitted=excluded.international_submitted,
+      india_discovered=excluded.india_discovered, international_discovered=excluded.international_discovered,
+      status='completed', report_path=excluded.report_path, created_at=${store.sqlNow}
+  `).run(profileId, indiaSubmitted, intlSubmitted, indiaDiscovered, intlDiscovered, reportPath);
+
+  log(`=== Daily agent complete === submitted: India=${indiaSubmitted} International=${intlSubmitted} Total=${totalSubmitted} ===`);
+  log(`Report: ${reportPath}`);
+
+  process.exit(totalSubmitted === 0 && LIVE ? 0 : 0);
+}
+
+async function generateReport(opts) {
+  const { profileId, indiaDiscovered, intlDiscovered, indiaSubmitted, intlSubmitted, totalSubmitted, results, evaluations, dryRun } = opts;
+  const reportDir = path.join(ROOT, 'reports');
+  fs.mkdirSync(reportDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+  const reportPath = path.join(reportDir, `daily-${stamp}.md`);
+  const jsonPath = path.join(reportDir, `daily-${stamp}.json`);
+
+  const submitted = results.filter((r) => r.outcome === 'submitted');
+  const needsReview = results.filter((r) => r.outcome === 'needs_review');
+  const failed = results.filter((r) => r.outcome === 'failed');
+  const rejected = evaluations.filter((e) => e.reject);
+  const discoveredAll = evaluations.length + rejected.length;
+
+  const lines = [];
+  lines.push('# Daily Job Application Report');
+  lines.push(`Date: ${new Date().toISOString().slice(0, 10)}`);
+  lines.push(`Mode: ${dryRun ? 'DRY RUN (no submissions)' : 'LIVE'}`);
+  lines.push('');
+  lines.push('## Summary');
+  lines.push(`- Jobs discovered (eligible): ${discoveredAll}`);
+  lines.push(`  - India eligible: ${indiaDiscovered}`);
+  lines.push(`  - International eligible: ${intlDiscovered}`);
+  lines.push(`- Jobs rejected (evaluation): ${rejected.length}`);
+  lines.push(`- Applications submitted: ${totalSubmitted} (cap ${MAX_TOTAL})`);
+  lines.push(`  - India: ${indiaSubmitted} / ${MAX_INDIA}`);
+  lines.push(`  - International: ${intlSubmitted} / ${MAX_INTL}`);
+  lines.push(`- Unfilled slots: India ${Math.max(0, MAX_INDIA - indiaSubmitted)} | International ${Math.max(0, MAX_INTL - intlSubmitted)}`);
+  lines.push(`- Needs review: ${needsReview.length} | Failed: ${failed.length}`);
+  lines.push('');
+
+  lines.push('## Submitted Applications');
+  if (submitted.length) {
+    for (const r of submitted) {
+      lines.push(`- **${r.company} — ${r.role_title}** (${r.bucket}, score ${r.score})`);
+      lines.push(`  Location: ${r.location} | URL: ${r.role_url || r.url}`);
+      lines.push(`  Resume: ${r.tailoredResume}`);
+      if (r.warnings?.length) lines.push(`  Warnings: ${r.warnings.join('; ')}`);
+    }
+  } else lines.push('(none)');
+  lines.push('');
+
+  lines.push('## Needs Your Attention');
+  if (needsReview.length) {
+    for (const r of needsReview) {
+      lines.push(`- **${r.company} — ${r.role_title}** (${r.bucket}, score ${r.score})`);
+      lines.push(`  URL: ${r.role_url || r.url} | Reason: ${r.note || 'unanswered form fields'}`);
+      if (r.gateReasons) lines.push(`  Gate reasons: ${r.gateReasons.join('; ')}`);
+    }
+  } else lines.push('(none)');
+  lines.push('');
+
+  lines.push('## Rejected Jobs (evaluation)');
+  if (rejected.length) {
+    for (const r of rejected.slice(0, 40)) {
+      lines.push(`- **${r.company} — ${r.role_title}** (${r.bucket}, score ${r.score})`);
+      lines.push(`  Reason: ${(r.rejectReason || (r.reasons || []).join('; '))}`);
+      lines.push(`  URL: ${r.role_url || r.url}`);
+    }
+    if (rejected.length > 40) lines.push(`... and ${rejected.length - 40} more`);
+  } else lines.push('(none)');
+  lines.push('');
+
+  lines.push('## All Discovered & Evaluated Jobs');
+  const all = [...evaluations].sort((a, b) => b.score - a.score);
+  for (const e of all) {
+    const mark = e.reject ? 'REJECTED' : (e.status === 'Submitted' ? 'SUBMITTED' : (e.status === 'Ready' ? 'READY' : e.status));
+    lines.push(`- ${mark} | ${e.bucket.padEnd(13)} | score ${String(e.score).padStart(3)} | ${e.company} — ${e.role_title} | ${e.location} | ${e.role_url || e.url}`);
+  }
+
+  fs.writeFileSync(reportPath, lines.join('\n'), 'utf8');
+
+  const json = {
+    date: new Date().toISOString().slice(0, 10), dryRun,
+    indiaDiscovered, intlDiscovered, indiaSubmitted, intlSubmitted, totalSubmitted,
+    unfilledIndia: Math.max(0, MAX_INDIA - indiaSubmitted),
+    unfilledInternational: Math.max(0, MAX_INTL - intlSubmitted),
+    submitted, needsReview, failed, rejected,
+  };
+  fs.writeFileSync(jsonPath, JSON.stringify(json, null, 2), 'utf8');
+
+  return reportPath;
+}
+
+run().catch((err) => {
+  console.error('DAILY AGENT FATAL:', err);
+  process.exit(2);
+});

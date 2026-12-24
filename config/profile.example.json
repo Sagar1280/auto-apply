@@ -1,0 +1,64 @@
+{
+  "$comment": "VERIFIED CANDIDATE PROFILE — copy to private/profile.json (gitignored, never commit) or set PROFILE_JSON env var. Fill only facts you can verify from your resume. Do not invent skills, dates, or employers.",
+  "identity": {
+    "first_name": "Sagar",
+    "last_name": "Murali",
+    "email": "sagarmurali2004@gmail.com",
+    "phone": "+91 78921 88638",
+    "linkedin": "https://linkedin.com/in/sagar-m-138334266",
+    "github": "https://github.com/sagarmurali"
+  },
+  "location": {
+    "city": "", "state": "", "country": "India",
+    "note": "Based in India; authorized to work in India."
+  },
+  "employment": {
+    "currently_employed": 1,
+    "current_employer": "IndusInd Bank",
+    "current_title": "Management Trainee",
+    "years_of_experience": "0-1",
+    "start_availability": "Immediately"
+  },
+  "education": {
+    "school": "National Institute of Technology Karnataka (NITK), Surathkal",
+    "degree": "B.Tech",
+    "discipline": "Electronics and Communication Engineering",
+    "edu_start_year": "2022",
+    "edu_end_year": "2026"
+  },
+  "work_authorization": {
+    "work_authorized": 1,
+    "needs_sponsorship": 1,
+    "visa_status": "other",
+    "sponsorship_note": "Indian citizen based in India. Authorized to work in India without sponsorship. For international roles, will require visa sponsorship unless the role is explicitly remote and open to applicants from India.",
+    "willing_to_relocate": 1
+  },
+  "profile": {
+    "is_student": 0,
+    "over_18": 1,
+    "no_noncompete": 1,
+    "desired_compensation": "Above ₹12 LPA (current CTC ₹12 LPA); open to discussion based on the full role and total compensation.",
+    "how_heard": "Company career page",
+    "background": "Less than 1 year of experience as a Management Trainee at IndusInd Bank, where I built AI-powered agents and Playwright automation frameworks. B.Tech in Electronics and Communication Engineering from NITK Surathkal (2022–2026). Skills: Java, JavaScript, TypeScript, Node.js, Playwright, AI agents, MCP, CI/CD, REST APIs, MySQL, PostgreSQL, Elasticsearch.",
+    "positioning": "I am a Java and JavaScript/TypeScript backend-focused engineer with hands-on experience building AI agents (LangChain, RAG, MCP) and Playwright test automation. I am looking for SDE 1 / Backend / Full Stack / QA Automation / AI Automation Engineer roles where I can contribute to production systems."
+  },
+  "skills": {
+    "languages": ["Java", "JavaScript", "TypeScript", "Python", "C++", "SQL"],
+    "backend": ["Node.js", "Express.js", "Fastify", "Spring Boot", "REST APIs", "WebSockets"],
+    "frontend": ["React", "Next.js"],
+    "ai": ["LLMs", "Agentic RAG", "LangChain", "AI Agents", "Model Context Protocol (MCP)"],
+    "databases": ["MySQL", "PostgreSQL", "Elasticsearch"],
+    "testing_automation": ["Playwright", "Insomnia", "JMeter"],
+    "devops": ["Git", "GitHub", "Maven", "Jenkins", "Kibana"],
+    "cs": ["Data Structures and Algorithms", "OOP", "Operating Systems", "DBMS", "System Design", "Multithreading"]
+  },
+  "salary": {
+    "current_ctc_inr_lpa": 12,
+    "preference_inr_lpa": 12,
+    "note": "Prefer above ₹12 LPA where disclosed; do not reject a suitable job solely because salary is not disclosed."
+  },
+  "resume": {
+    "source": "C:/Users/Sagar Work/Desktop/Sagar_Murali_Resume.pdf",
+    "note": "Original resume is the source of truth. Tailored variants are derived factually and stored per-application."
+  }
+}

@@ -27,7 +27,17 @@ if (process.env.NODE_ENV === 'production' && !process.env.APP_PASSWORD) {
 const app = express();
 const PORT = process.env.PORT || 3001;
 
-app.use(cors());
+// Same-origin/localhost only: the API serves private candidate data (profile,
+// resume, application history). Never allow arbitrary origins to read it.
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173')
+  .split(',').map((s) => s.trim()).filter(Boolean);
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin) return cb(null, true); // curl / scripts / same-origin
+    cb(null, allowedOrigins.includes(origin) ? true : false);
+  },
+  credentials: false,
+}));
 app.use(express.json());
 
 app.use('/api/auth', require('./routes/auth'));

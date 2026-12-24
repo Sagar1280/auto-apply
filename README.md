@@ -222,3 +222,54 @@ NODE_ENV=production APP_PASSWORD=... npm start   # serves API + built UI on :300
 ```
 
 Set `DB_PATH` and `UPLOADS_DIR` to a mounted volume when deploying.
+
+## Autonomous Daily Job Agent
+
+The repo also includes an autonomous daily job-search and application agent
+(see `IMPLEMENTATION_PLAN.md` for the full design). It discovers roles from
+multiple public ATS/job-board APIs, evaluates each against your verified
+resume, and applies to up to 5 India + 5 international jobs per day (max 10
+total), never re-applying to the same job.
+
+### Setup (one time, local)
+
+```bash
+npm run setup:private      # creates private/profile.json, uploads/resume.pdf, .env
+```
+
+Edit `private/profile.json` (gitignored — never commit) with your verified
+details, then place your original resume at `uploads/resume.pdf`. Set
+`DEEPSEEK_API_KEY` in `.env` for LLM-based evaluation (optional; rule-based
+matching works without it).
+
+For scheduled runs on GitHub Actions, add these secrets to your repository:
+`DEEPSEEK_API_KEY`, `PROFILE_JSON` (base64), `RESUME_BASE64` (base64 of your
+resume PDF), and optionally `DATABASE_URL` (Supabase/Neon PostgreSQL —
+recommended because CI runners are ephemeral and SQLite history would be lost).
+
+### Running
+
+```bash
+# Dry run: discover, evaluate, rank, tailor resumes — but do NOT submit
+npm run daily -- --dry-run
+
+# Live: submit up to 5 India + 5 international applications (max 10/day)
+npm run daily
+
+# Generate a report from persisted history
+npm run report
+```
+
+### Safety properties
+
+- **Fail-closed**: never submit without a confirmed submission signal from the
+  ATS. Uncertain outcomes become "Needs Review" and block re-apply.
+- **No guessing**: work authorization, sponsorship, legal declarations, and
+  demographic questions are never auto-answered.
+- **No double-applies**: dedup on canonical URL + (company, role) with UNIQUE
+  indexes; enforced server-side.
+- **Daily caps**: 5 India + 5 international + 10 total successful applications
+  per day, enforced server-side.
+- **No secrets committed**: API keys, credentials, resume, profile, and browser
+  sessions live in gitignored `private/`, `uploads/`, `.env`.
+

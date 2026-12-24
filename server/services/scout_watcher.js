@@ -5,7 +5,7 @@
 // roles (sources exhausted), resetting as soon as anything lands. An all-scouts
 // failure retries at base cadence — that's an outage, not exhaustion.
 
-const { exec } = require('child_process');
+const { execFile } = require('child_process');
 const path = require('path');
 const cron = require('node-cron');
 const db = require('../db');
@@ -48,8 +48,9 @@ async function triggerScout(profileId, reason) {
 
   try {
     const result = await new Promise((resolve) => {
-      exec(
-        `node ${SCOUT_SCRIPT} --profile-id ${profileId}`,
+      execFile(
+        process.execPath,
+        [SCOUT_SCRIPT, '--profile-id', String(Number(profileId))],
         { cwd: CWD, timeout: SCRIPT_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 },
         (err, stdout, stderr) => resolve({ err, stdout: stdout || '', stderr: stderr || '' })
       );

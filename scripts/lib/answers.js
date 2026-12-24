@@ -37,7 +37,10 @@ const DECLINE_RE = /decline|prefer not|not to disclose|don'?t wish|do not (wish|
 function buildPolicy(profile) {
   function pickYesNo(qLab) {
     const q = (qLab || '').toLowerCase();
-    let want = 'yes';
+    // Fail closed: an unrecognized question is NEVER answered "Yes". The ATS
+    // engines skip null and surface a warning so the application is flagged
+    // Needs Review instead of asserting an unverified claim.
+    let want = null;
 
     // Employment status. Any "currently employed/working" phrasing answers from
     // the profile — the generic default-yes once claimed employment for an

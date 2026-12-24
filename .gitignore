@@ -4,6 +4,12 @@ client/dist/
 data/
 uploads/
 screenshots/
+.apply-browser-profile/
+private/
+reports/
 .env
+.env.*
+!.env.example
 .DS_Store
 *.log
+gh_seccode.txt

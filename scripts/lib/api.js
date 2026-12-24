@@ -143,8 +143,10 @@ async function fetchProfile(profileId) {
     background: p.background || '',
     positioning: p.positioning || p.background || '',
     desiredComp: p.desired_compensation || '',
-    startAvailability: p.start_availability || 'Immediately',
-    howHeard: p.how_heard || 'LinkedIn',
+    // Never guess availability, referral source, or compensation — null means
+    // "skip and flag Needs Review" if a form requires it.
+    startAvailability: p.start_availability || null,
+    howHeard: p.how_heard || null,
 
     resume: p.resume_path,
     resumeFilename: p.resume_filename || '',

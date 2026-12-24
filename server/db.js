@@ -273,7 +273,9 @@ function normalizeUrl(url) {
 // re-add can burn a per-company ATS cap slot.
 function classifySkip(text) {
   const t = String(text || '');
-  if (/senior|staff|principal|distinguished|director|manager|clearance|on-?site|relocat|poor-?fit|not a fit|disqualif|over-?qualif|already applied|already_applied/i.test(t)) {
+  // Note: onsite/hybrid are NOT permanent skips — many suitable Indian roles
+  // are onsite or hybrid. Seniority, clearance and fit remain permanent.
+  if (/senior|staff|principal|distinguished|director|manager|clearance|poor-?fit|not a fit|disqualif|over-?qualif|already applied|already_applied/i.test(t)) {
     return { skip_class: 'permanent', reopen_after: null };
   }
   if (/\bcap\b|limit|window|at.cap/i.test(t)) {
