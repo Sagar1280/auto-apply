@@ -1,9 +1,35 @@
 {
-  "$comment": "Job-discovery source configuration. Each source is a legitimate public API/feed. No scraping, no CAPTCHA/anti-bot bypass. Rate limits respected per source.",
+  "$comment": "Job-discovery source configuration. Each source is a legitimate public API/feed. No scraping, no CAPTCHA/anti-bot bypass. Rate limits respected per source. Indian companies added for SDE roles (India-eligible).",
   "sources": {
     "ashby": { "enabled": true, "boards": [], "note": "Populated at runtime from config/boards.json" },
     "greenhouse": { "enabled": true, "boards": {}, "note": "Populated at runtime from config/boards.json" },
-    "lever": { "enabled": true, "boards": ["indusindbank","zomato","swiggy","flipkart","phonepe","razorpay","freshworks","zerodha","postman","hasura","browserstack","wingify","clevertap","moengage","gupshup","jio-platforms","tcs","infosys","wipro","hcltech","tech-mahindra","ltimindtree","microsoft","google","amazon","adobe","salesforce","atlassian","notion","linear","vercel","netlify","stripe","shopify","github","gitlab","figma","canva","dropbox","airbnb","uber","lyft","netflix","spotify","twilio","sendgrid","mongodb","redis","elastic","confluent","databricks","snowflake","hashicorp","hashicorp","terraform","docker","kubernetes","openshift","redhat","canonical","suse","suse","sles"], "note": "Lever public postings API boards" },
+    "lever": {
+      "enabled": true,
+      "boards": [
+        "flipkart", "zomato", "swiggy", "phonepe", "razorpay", "freshworks",
+        "zerodha", "postman", "browserstack", "wingify", "clevertap", "moengage",
+        "gupshup", "meesho", "dream11", "cred", "groww", "inmobi", "sharechat",
+        "dailyhunt", "ola", "uber", "cultsport", "vector", "blackbuck", "lambda",
+        "instamojo", "razorpay", "payment", "bounce", "zepto", "blinkit",
+        "swiggy-genie", "swiggy-genius", "swiggy-instamart",
+        "tcs", "infosys", "wipro", "hcltech", "tech-mahindra", "ltimindtree",
+        "mphasis", "birlasoft", "coforge", "happiest-minds", "sonata-software",
+        "cyient", "kpit", "persistent-systems", "zensar", "tata-technologies",
+        "microsoft", "google", "amazon", "adobe", "salesforce", "atlassian",
+        "notion", "vercel", "netlify", "stripe", "shopify", "github", "gitlab",
+        "figma", "canva", "dropbox", "airbnb", "lyft", "netflix", "spotify",
+        "twilio", "sendgrid", "mongodb", "redis", "elastic", "confluent",
+        "databricks", "snowflake", "hashicorp", "docker", "kubernetes",
+        "openshift", "redhat", "canonical", "suse", "sles", "hasura",
+        "convex", "linear", "replit", "raycast", "granola", "granola-ai",
+        "linear-app", "temporal", "prefect", "dagster", "materialize",
+        "planetscale", "neon", "clickhouse", "tinybird", "e2b", "sfcompute",
+        "coder", "daytona", "braintrust", "humanloop", "langfuse", "hex",
+        "deepnote", "glean", "railway", "unstructured", "vapi", "retell",
+        "fal", "warp", "zed", "cartesia", "krea", "exa", "tavus", "deepgram"
+      ],
+      "note": "Lever public postings API boards — includes Indian product + services companies"
+    },
     "remoteok": { "enabled": true },
     "remotive": { "enabled": true, "categories": ["software-dev","javascript","java","devops-ops","qa-engineering","product-design"] },
     "jobicy": { "enabled": true, "keywords": ["software engineer","java developer","backend developer","full stack developer","automation engineer","ai engineer"] },

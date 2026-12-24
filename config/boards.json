@@ -1,13 +1,6 @@
 {
   "$comment": "Scout configuration. Edit freely: 'ashby' entries are jobs.ashbyhq.com board slugs, 'greenhouse' entries are boards-api.greenhouse.io board tokens (slug -> display name). Filters are case-insensitive regex strings applied to role titles; a title must match 'relevant' and not match 'disqualify'. Set usOnly=false to keep non-US roles.",
   "filters": {
-    // Target roles (<1 year experience): SDE 1, Software Engineer, Java
-    // Developer, Backend Developer, Full Stack Developer, Automation Engineer /
-    // QA Automation, AI Automation Engineer, Junior AI Engineer,
-    // Software Development Engineer. Entry-level / junior / intern / associate
-    // roles are WANTED — do not disqualify them here; the matcher handles
-    // seniority. usOnly=false so Indian and international roles are kept;
-    // location eligibility is decided by scripts/lib/location.js.
     "relevant": "\\b(software engineer|swe|sde|software development engineer|java developer|backend(?:[- ]?(?:engineer|developer))?|full.?stack(?:[- ]?(?:engineer|developer))?|automation engineer|qa automation|sdet|quality assurance|ai automation engineer|junior ai engineer|ai engineer|machine learning engineer|ml engineer|backend developer|full stack developer|frontend engineer|product engineer|api engineer|devops engineer|cloud engineer|site reliability|sre|data engineer|test automation|automation testing)\\b",
     "disqualify": "\\b(senior|staff|principal|distinguished|fellow|director|manager|lead|head of|vp|chief|architect|engineering manager|team lead|tech lead|sales|recruiter|product manager|marketing|customer success|sdr|operations lead|legal|finance|accounting|human resources|it admin|hardware|research scientist|technical recruiter|designer)\\b",
     "usOnly": false
@@ -22,7 +15,10 @@
     "planetscale", "neon", "clickhouse", "tinybird", "e2b", "sfcompute", "coder",
     "daytona", "braintrust", "humanloop", "langfuse", "hex", "deepnote", "glean",
     "railway", "unstructured", "vapi", "retell", "fal", "warp", "zed", "cartesia",
-    "krea", "exa", "tavus", "deepgram"
+    "krea", "exa", "tavus", "deepgram",
+    "razorpay", "browserstack", "meesho", "cred", "groww", "dream11", "phonepe",
+    "swiggy", "zomato", "freshworks", "postman", "zerodha", "instamojo",
+    "clevertap", "moengage", "gupshup", "wingify", "hasura"
   ],
   "greenhouse": {
     "arizeai": "Arize AI", "snorkelai": "Snorkel AI", "tecton": "Tecton",
@@ -35,6 +31,8 @@
     "fivetran": "Fivetran", "scaleai": "Scale AI", "huggingface": "Hugging Face",
     "runwayml": "Runway", "figma": "Figma", "retool": "Retool", "airtable": "Airtable",
     "brex": "Brex", "mercury": "Mercury", "rippling": "Rippling", "instabase": "Instabase",
-    "notion": "Notion", "abridge": "Abridge", "suno": "Suno"
+    "notion": "Notion", "abridge": "Abridge", "suno": "Suno",
+    "freshworks": "Freshworks", "postman": "Postman", "zerodha": "Zerodha",
+    "razorpay": "Razorpay", "browserstack": "BrowserStack"
   }
 }
