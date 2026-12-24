@@ -36,7 +36,7 @@ const RESUME_PATH = path.join(RESUME_DIR, 'resume.pdf');
 const MAX_INDIA = Number(process.env.MAX_INDIA_APPLICATIONS || 5);
 const MAX_INTL = Number(process.env.MAX_INTL_APPLICATIONS || 5);
 const MAX_TOTAL = Number(process.env.MAX_TOTAL_APPLICATIONS || 10);
-const MIN_SCORE = Number(process.env.MIN_MATCH_SCORE || 70);
+const MIN_SCORE = Number(process.env.MIN_MATCH_SCORE || 60);
 
 const DRY_RUN = process.argv.includes('--dry-run');
 const LIVE = !DRY_RUN;
