@@ -117,12 +117,59 @@ async function alreadyProcessed(profileId, companyKey, roleKey, roleUrlKey) {
   return app;
 }
 
+// ── Company-level auto-block on repeated/terminal failures ──────────────────
+// Called after a Failed outcome. Records why the role failed so the report
+// can surface it, and writes a company_policy 'blocked' row so future runs
+// skip the whole company without re-attempting.
+//
+// Terminal failure reasons that warrant an immediate block:
+//   security_code_required  — Greenhouse email-verification; we can't fulfil it on CI
+//   closed_or_dup           — role is closed/already applied
+//   unsupported_ats         — ATS type the engine doesn't handle
+//   page_open_failed        — persistent browser crash for this role
+//
+// Transient reasons (network, timeout) are NOT blocked — they will be retried
+// next run via the existing 'Failed' status retry path.
+const TERMINAL_FAILURE_PATTERNS = [
+  { re: /security.?code.?required|SECURITY_CODE_REQUIRED/i, reason: 'Greenhouse email-verification code required; cannot fulfil on CI' },
+  { re: /closed_or_dup/i,                                    reason: 'Role is closed or already applied' },
+  { re: /unsupported_ats/i,                                   reason: 'ATS type not supported by any engine' },
+];
+
+async function maybeBlockCompany(profileId, companyKey, companyName, failureNote) {
+  const match = TERMINAL_FAILURE_PATTERNS.find((p) => p.re.test(failureNote || ''));
+  if (!match) return null; // transient — do not block
+  const reason = `Auto-blocked: ${match.reason} (failure: ${(failureNote || '').slice(0, 120)})`;
+  try {
+    if (store.PG) {
+      await store.prepare(
+        'INSERT INTO company_policy (profile_id, company_key, policy, reason) VALUES ($1, $2, $3, $4) ON CONFLICT (profile_id, company_key) DO UPDATE SET policy=$3, reason=$4'
+      ).run(profileId, companyKey, 'blocked', reason);
+    } else {
+      await store.prepare(
+        'INSERT OR REPLACE INTO company_policy (profile_id, company_key, policy, reason) VALUES (?, ?, ?, ?)'
+      ).run(profileId, companyKey, 'blocked', reason);
+    }
+    log(`AUTO-BLOCKED company "${companyName}" (key: ${companyKey}): ${reason}`);
+  } catch (err) {
+    log(`AUTO-BLOCK write failed for "${companyName}": ${err.message}`);
+  }
+  return reason;
+}
+
 async function run() {
   log(`=== Daily agent start === dryRun=${DRY_RUN} maxIndia=${MAX_INDIA} maxIntl=${MAX_INTL} maxTotal=${MAX_TOTAL} minScore=${MIN_SCORE}`);
   if (LIVE) log('WARNING: LIVE mode — applications will be submitted. Use --dry-run to review first.');
 
   await store.initSchema();
   const flat = toFlat();
+
+  // Load dynamic company blocklist from DB (auto-blocked on previous failures).
+  const dbBlocked = await store.prepare(
+    "SELECT company_key, reason FROM company_policy WHERE profile_id = (SELECT id FROM profiles ORDER BY id ASC LIMIT 1) AND policy = 'blocked'"
+  ).all().catch(() => []);
+  const dbBlockedSet = new Set((dbBlocked || []).map((r) => r.companyKey || r.company_key));
+  if (dbBlocked.length) log(`DB-blocked companies (${dbBlocked.length}): ${[...dbBlockedSet].join(', ')}`);
   const resumePath = await ensureResume(flat);
   flat.resume = resumePath;
   flat.resumeFilename = path.basename(resumePath);
@@ -147,6 +194,11 @@ async function run() {
     // Company blocklist — skip silently, no DB record.
     if (flat.blockedCompanies && flat.blockedCompanies.includes(ck)) {
       log(`BLOCKED company: ${raw.company} — skipping`);
+      continue;
+    }
+    // DB auto-blocklist (terminal failures from previous runs).
+    if (dbBlockedSet.has(ck)) {
+      log(`DB-BLOCKED company: ${raw.company} — skipping`);
       continue;
     }
 
@@ -304,6 +356,7 @@ async function run() {
       if (!ats) {
         log(`SKIP (unsupported ATS): ${e.company} — ${e.role_title}`);
         await store.prepare(`UPDATE job_evaluations SET status='Evaluated', rejection_reason='unsupported_ats' WHERE id = ?`).run(e.id);
+        await maybeBlockCompany(profileId, e.companyKey, e.company, 'unsupported_ats');
         results.push({ ...e, outcome: 'skipped_unsupported_ats', reason: 'unsupported_ats' });
         continue;
       }
@@ -401,6 +454,11 @@ async function run() {
         appStatus = clicked ? 'Needs Review' : 'Failed';
         note = engineResult.note || engineResult.status;
         log(`${clicked ? 'CLICKED-UNCONFIRMED' : 'FAILED'}: ${e.company} — ${e.role_title}: ${note}`);
+        // Auto-block company if this is a terminal failure reason.
+        if (!clicked) {
+          const blockReason = await maybeBlockCompany(profileId, e.companyKey, e.company, note);
+          if (blockReason) note = blockReason;
+        }
       }
 
       await store.prepare(`
@@ -504,6 +562,18 @@ async function generateReport(opts) {
     }
   } else lines.push('(none)');
   lines.push('');
+
+  // Auto-blocked companies (written to DB this run or in previous runs).
+  const autoBlocked = await store.prepare(
+    "SELECT company_key, reason FROM company_policy WHERE profile_id = ? AND policy = 'blocked' ORDER BY rowid DESC LIMIT 50"
+  ).all(profileId).catch(() => []);
+  if (autoBlocked && autoBlocked.length) {
+    lines.push('## Auto-Blocked Companies (will be skipped on future runs)');
+    for (const b of autoBlocked) {
+      lines.push(`- **${b.company_key}**: ${b.reason}`);
+    }
+    lines.push('');
+  }
 
   lines.push('## Rejected Jobs (evaluation)');
   if (rejected.length) {
