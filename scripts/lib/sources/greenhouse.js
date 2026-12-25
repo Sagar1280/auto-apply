@@ -22,17 +22,27 @@ async function fetchGreenhouse(token, companyName) {
   const data = r.data || {};
   const jobs = [];
   const listing = data.jobs || [];
-  console.log(`[greenhouse:${token}] fetching descriptions for ${listing.length} job(s)…`);
+
+  // Pre-filter by location before fetching descriptions — avoids hundreds of
+  // API calls for jobs in US/EU offices that will be classified ineligible anyway.
+  const { isIndiaLocation, isIntlRegion } = require('../location');
+  const eligible = listing.filter((j) => {
+    const loc = j.location?.name || '';
+    // Keep jobs with India location, international regions, remote signal, or no location (unknown = keep).
+    return !loc || isIndiaLocation(loc) || isIntlRegion(loc) || /\bremote\b/i.test(loc);
+  });
+
+  console.log(`[greenhouse:${token}] ${listing.length} total → ${eligible.length} location-eligible → fetching descriptions…`);
   let fetched = 0;
-  for (const j of listing) {
+  for (const j of eligible) {
     // The jobs list endpoint omits description; fetch each job detail.
     let description = j.content || j.description || '';
     if (!description && j.id) {
       description = await fetchGreenhouseJobDetail(token, j.id);
     }
     fetched++;
-    if (fetched % 10 === 0 || fetched === listing.length) {
-      console.log(`[greenhouse:${token}] ${fetched}/${listing.length} descriptions fetched`);
+    if (fetched % 10 === 0 || fetched === eligible.length) {
+      console.log(`[greenhouse:${token}] ${fetched}/${eligible.length} descriptions fetched`);
     }
     jobs.push({
       company: companyName || token,

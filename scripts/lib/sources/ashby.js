@@ -22,18 +22,26 @@ async function fetchAshby(slug) {
   const data = r.data || {};
   const companyName = data?.jobs?.[0]?.organizationName || slug.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   const jobs = [];
-  const listed = (data.jobs || []).filter((j) => j.isListed);
-  console.log(`[ashby:${slug}] fetching descriptions for ${listed.length} job(s)…`);
+
+  // Pre-filter by location before fetching descriptions.
+  const { isIndiaLocation, isIntlRegion } = require('../location');
+  const allListed = (data.jobs || []).filter((j) => j.isListed);
+  const eligible = allListed.filter((j) => {
+    const loc = j.location || '';
+    return !loc || isIndiaLocation(loc) || isIntlRegion(loc) || /\bremote\b/i.test(loc);
+  });
+
+  console.log(`[ashby:${slug}] ${allListed.length} total → ${eligible.length} location-eligible → fetching descriptions…`);
   let fetched = 0;
-  for (const j of listed) {
+  for (const j of eligible) {
     // The job-board list endpoint returns empty descriptions; fetch each job detail.
     let description = j.description || '';
     if (!description && j.id) {
       description = await fetchAshbyJobDetail(slug, j.id);
     }
     fetched++;
-    if (fetched % 10 === 0 || fetched === listed.length) {
-      console.log(`[ashby:${slug}] ${fetched}/${listed.length} descriptions fetched`);
+    if (fetched % 10 === 0 || fetched === eligible.length) {
+      console.log(`[ashby:${slug}] ${fetched}/${eligible.length} descriptions fetched`);
     }
     jobs.push({
       company: companyName,
