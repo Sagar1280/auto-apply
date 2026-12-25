@@ -143,6 +143,13 @@ async function run() {
     const ck = companyKey(raw.company);
     const rk = roleKey(raw.role_title || raw.title);
     const ruk = store.normalizeUrl(raw.role_url || raw.url);
+
+    // Company blocklist — skip silently, no DB record.
+    if (flat.blockedCompanies && flat.blockedCompanies.includes(ck)) {
+      log(`BLOCKED company: ${raw.company} — skipping`);
+      continue;
+    }
+
     const existing = await alreadyProcessed(profileId, ck, rk, ruk);
     if (existing) {
       // Retry Ready / Evaluated rows (never selected last run) and Failed rows

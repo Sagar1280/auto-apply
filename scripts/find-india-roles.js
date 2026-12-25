@@ -5,14 +5,22 @@ const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const { discoverIndiaJobs } = require('./lib/sources');
 const { evaluate, minimumYears } = require('./lib/matcher');
+const { toFlat } = require('./lib/private-profile');
 
 async function main() {
+  const flat = toFlat();
+  const blockedKeys = flat.blockedCompanies || [];
+  const normalizeKey = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
   const minScore = Number(process.env.MIN_MATCH_SCORE || 60);
   if (!Number.isFinite(minScore) || minScore < 0 || minScore > 100) throw new Error('Invalid MIN_MATCH_SCORE');
   const { jobs, errors } = await discoverIndiaJobs();
   const seen = new Set();
   const matches = [];
   for (const job of jobs) {
+    // Skip blocked companies.
+    if (blockedKeys.includes(normalizeKey(job.company))) continue;
+
     const result = evaluate(job);
     if (result.reject || result.bucket !== 'india' || result.score < minScore || !job.role_url || seen.has(job.role_url)) continue;
     seen.add(job.role_url);

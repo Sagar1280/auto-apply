@@ -156,6 +156,7 @@ function toFlat() {
     race: p.profile.race || null,
     dialCode: p.profile.dial_code || 'in',
     cleanRecord: null,
+    blockedCompanies: (p.blocklist?.companies || []).map((c) => c.toLowerCase().replace(/[^a-z0-9]/g, '')),
 
     background: p.profile.background || '',
     positioning: p.profile.positioning || '',
