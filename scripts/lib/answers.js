@@ -19,7 +19,10 @@
 'use strict';
 
 // Questions that must never be auto-answered (demographics / diversity surveys).
-const DEMOGRAPHIC_RE = /\bgender\b|gender identity|transgender|sexual orientation|\brace\b|ethnic|hispanic|latino|\bveteran\b|disabilit|disabled status|age range|(your|current) age\b|what is your age|diversity survey|do you identify as/i;
+// EXCEPTION: gender is answered from the verified profile when explicitly set.
+const DEMOGRAPHIC_RE = /gender identity|transgender|sexual orientation|\brace\b|ethnic|hispanic|latino|\bveteran\b|disabilit|disabled status|age range|(your|current) age\b|what is your age|diversity survey|do you identify as/i;
+// Gender is handled separately — answered only when profile.gender is set.
+const GENDER_RE = /\bgender\b/i;
 
 // "How did you hear about us" phrasings — shared across ATSes.
 const SOURCE_Q_RE = /how did you hear|hear about (this|us|the)|referral source|source of application|where did you (hear|find)/i;
@@ -147,7 +150,18 @@ function buildPolicy(profile) {
     profile,
     pickYesNo,
     textAnswer,
-    isDemographic: (label) => DEMOGRAPHIC_RE.test(label || ''),
+    isDemographic: (label) => {
+      if (GENDER_RE.test(label || '') && profile.gender) return false; // gender answered from profile
+      return DEMOGRAPHIC_RE.test(label || '') || GENDER_RE.test(label || '');
+    },
+    // Returns the option regex to pick for a gender field, or null if not set.
+    genderOptionRe: (label) => {
+      if (!GENDER_RE.test(label || '') || !profile.gender) return null;
+      const g = profile.gender.toLowerCase();
+      if (g === 'male') return /^male$|^man$|\bmale\b/i;
+      if (g === 'female') return /^female$|^woman$|\bfemale\b/i;
+      return new RegExp(g, 'i');
+    },
     isSourceQuestion: (label) => SOURCE_Q_RE.test(label || ''),
   };
 }

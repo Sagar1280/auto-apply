@@ -152,6 +152,7 @@ function toFlat() {
     over18: !!p.profile.over_18,
     willingToRelocate: !!p.work_authorization.willing_to_relocate,
     noNoncompete: !!p.profile.no_noncompete,
+    gender: p.profile.gender || null,
     cleanRecord: null,
 
     background: p.profile.background || '',

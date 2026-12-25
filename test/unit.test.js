@@ -69,10 +69,18 @@ test('matcher: accepts relevant fresher and two-year roles and excludes advanced
   assert.equal(evaluate(job({ role_title: 'Recruiter' })).reject, true);
 });
 
-test('matcher: covers resume-related engineering specialties', () => {
-  for (const role_title of ['Java Developer', 'Backend Engineer', 'Full Stack Developer', 'Frontend Engineer',
-    'QA Automation Engineer', 'SDET', 'AI Automation Engineer', 'Applied AI Engineer', 'Data Engineer', 'Software Test Engineer']) {
-    assert.equal(evaluate(job({ role_title })).reject, false, role_title);
+test('matcher: covers target engineering roles (backend, AI, automation, devops — not pure frontend/manual QA)', () => {
+  // Should PASS
+  for (const role_title of ['Java Developer', 'Backend Engineer', 'Full Stack Developer',
+    'QA Automation Engineer', 'SDET', 'AI Automation Engineer', 'Applied AI Engineer',
+    'Data Engineer', 'Software Test Engineer', 'DevOps Engineer', 'Platform Engineer',
+    'Node.js Developer', 'AI Engineer']) {
+    assert.equal(evaluate(job({ role_title })).reject, false, `should accept: ${role_title}`);
+  }
+  // Should REJECT
+  for (const role_title of ['Frontend Engineer', 'React Developer', 'UI Developer',
+    'Quality Assurance Analyst', 'Manual Tester', 'QA Analyst']) {
+    assert.equal(evaluate(job({ role_title })).reject, true, `should reject: ${role_title}`);
   }
 });
 

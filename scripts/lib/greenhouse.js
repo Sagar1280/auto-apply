@@ -413,12 +413,25 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
       { question: 'Email', answer: profile.email }
     );
 
-    // Country
+    // Country — Greenhouse renders two kinds of country pickers:
+    // (a) a react-select with country names → match "India"
+    // (b) an intl-tel-input flag dropdown (iti-*) → skip, the phone
+    //     flag is handled by the phone fill step, not here.
     const countryRe = /united states/i.test(profile.country) ? /united states|^usa$|u\.?s\.?a\.?/i : phraseRegex(profile.country);
     if (await isSelect(page, 'country')) {
-      const cval = await robustPickSelect(page, 'country', countryRe, { type: profile.country });
-      if (cval) qa.push({ question: 'Country', answer: cval });
-      else result.warnings.push('country_pick_failed');
+      // Skip if this is an iti phone-flag select (id starts with iti- or
+      // the visible options look like dial codes "+1", "+91", etc.).
+      const firstOpt = await page.evaluate(() => {
+        const s = document.getElementById('country');
+        return s && s.options[0] ? s.options[0].text : '';
+      }).catch(() => '');
+      if (/^\+\d/.test(firstOpt.trim())) {
+        // Phone-code select — skip; the phone step handles it.
+      } else {
+        const cval = await robustPickSelect(page, 'country', countryRe, { type: profile.country });
+        if (cval) qa.push({ question: 'Country', answer: cval });
+        else result.warnings.push('country_pick_failed');
+      }
     }
 
     await page.evaluate(() => {
@@ -855,7 +868,7 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
 
     // EEO → always the decline/prefer-not option (never a demographic claim)
     for (const [fid, re] of [
-      ['gender', /decline|don't wish|prefer not/i],
+      ['gender', policy.genderOptionRe('gender') || /decline|don't wish|prefer not/i],
       ['hispanic_ethnicity', /decline|don't wish|prefer not|^No/i],
       ['veteran_status', /don't wish|not a (protected )?veteran|decline|prefer not/i],
       ['disability_status', /do not want|don't wish|decline|prefer not|not to answer/i],
@@ -863,6 +876,13 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
     for (const re of [/identify your race|what is your race|race\/?ethnicity|^race$/i, /gender identity/i, /sexual orientation/i]) {
       const id = await idByLabel(page, re);
       if (id) await robustPickSelect(page, id, /decline|don't wish|prefer not|not to answer|do not wish/i, { timeout: 8000 });
+    }
+    // Plain "Gender" field — answer Male from profile; don't conflate with
+    // "gender identity" (which stays declined above).
+    const genderFieldId = await idByLabel(page, /^\s*gender\s*\*?\s*$/i);
+    if (genderFieldId) {
+      const gRe = policy.genderOptionRe('gender') || /decline|don't wish|prefer not/i;
+      await robustPickSelect(page, genderFieldId, gRe, { type: profile.gender || '', timeout: 8000 });
     }
     const numericEeo = await page.evaluate(() => Array.from(document.querySelectorAll('input[id]')).filter((e) => /^\d+$/.test(e.id)).map((e) => e.id));
     for (const fid of numericEeo) { if (await isSelect(page, fid)) await robustPickSelect(page, fid, /don't wish|prefer not|decline|not listed|not to answer/i, { timeout: 6000 }); }

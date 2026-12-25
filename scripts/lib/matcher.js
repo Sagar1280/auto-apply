@@ -1,13 +1,12 @@
 // Rule-based job matching (0–100). Deterministic and testable; DeepSeek
 // (scripts/lib/deepseek.js) can override/refine the score and reasons.
 //
-// Target roles (<1 year experience): SDE 1, Software Engineer, Java Developer,
+// Target roles (6 months of experience, open to 1–2 year requirements): SDE 1, Software Engineer, Java Developer,
 // Backend Developer, Full Stack Developer, Automation Engineer / QA Automation,
 // AI Automation Engineer, Junior AI Engineer, Software Development Engineer.
 //
 // Hard rejects:
-//   1. Seniority mismatch (senior/staff/principal/director/manager/lead/head/vp/
-//      architect, or an explicit minimum of 3+ years experience).
+//   1. Seniority mismatch or an explicit minimum above 2 years.
 //   2. Work authorization / location not met.
 //   3. Mandatory skills the profile does not possess (clear stack mismatch).
 
@@ -16,12 +15,38 @@
 const { classifyLocation } = require('./location');
 
 // Target role keywords (matched against the job title).
-const TITLE_RE = /\b(software\s*engineer|swe\b|sde\b|software\s*development\s*engineer|java\s*developer|backend\s*(engineer|developer)|full.?stack\s*(engineer|developer)|automation\s*engineer|qa\s*automation|sdet|ai\s*automation\s*engineer|junior\s*ai\s*engineer|ai\s*engineer|machine\s*learning\s*engineer|ml\s*engineer|backend\s*developer|full[- ]stack\s*developer)\b/i;
+// Covers: SDE, backend, full-stack, AI/ML, automation, devops, QA automation.
+// EXCLUDED: pure frontend developer, pure QA/manual testing, UI developer.
+const TITLE_RE = /\b(software\s*(?:development|test(?:ing)?)?\s*engineer|swe|sde|(?:java|javascript|typescript|python|node\.?js|backend|back.end|full.?stack|ai\s*automation|test\s*automation|automation|applied\s*ai|generative\s*ai|genai|ai|llm|machine\s*learning|ml|data|integration|developer productivity|api|product|devops|platform|site\s*reliability|sre|cloud|infrastructure)\s*(?:engineer|developer)|qa\s*automation|sdet)\b/i;
+
+// Pure frontend / UI roles — rejected unless combined with backend/full-stack.
+const FRONTEND_ONLY_RE = /\b(front.?end\s+developer|ui\s+developer|react\s+developer|angular\s+developer|vue\s+developer|frontend\s+engineer(?!\s*[,/&].*(?:backend|full.?stack|api)))\b/i;
+
+// Pure QA / manual testing — rejected. QA automation is allowed (caught by TITLE_RE).
+const QA_MANUAL_RE = /\b(quality\s+assurance\s+analyst|manual\s+test(?:er|ing)|qa\s+analyst|qa\s+tester|test\s+analyst|testing\s+engineer(?!.*automat)|quality\s+engineer(?!.*automat))\b/i;
 
 // Seniority / experience disqualifiers (title-level).
-const SENIOR_TITLE_RE = /\b(senior|staff|principal|distinguished|director|manager|lead\b|head of|vp\b|chief|architect|engineering manager|team lead|tech lead)\b/i;
+const SENIOR_TITLE_RE = /\b(senior|staff|principal|distinguished|director|manager|lead|head of|vp|chief|architect|mid[\s-]*level)\b/i;
+const ADVANCED_LEVEL_RE = /\b(?:engineer|developer|sde|swe)\s+(?:III|IV|V|VI|[3-9])\b/i;
+function plainText(value) {
+  return String(value || '').replace(/&amp;/gi, '&').replace(/&nbsp;/gi, ' ')
+    .replace(/&#(?:x([\da-f]+)|(\d+));/gi, (_, hex, dec) => {
+      const n = parseInt(hex || dec, hex ? 16 : 10);
+      return n <= 0x10ffff ? String.fromCodePoint(n) : ' ';
+    }).replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+}
 // Explicit minimum years in title/description.
-const MIN_YEARS_RE = /\b(3\s*[\+\-]\s*years|4\s*[\+\-]\s*years|5\s*[\+\-]\s*years|7\s*[\+\-]\s*years|minimum of\s*\d+\s*years|at least\s*\d+\s*years)\b/i;
+function minimumYears(text) {
+  text = plainText(text);
+  const years = [];
+  // Read the lower bound of ranges and explicit minimums, including 2+ years.
+  const re = /\b(\d+(?:\.\d+)?)\s*(?:\+\s*|(?:[-–—]|to)\s*\d+(?:\.\d+)?\s*|\s+)(?:years?|yrs?)\b/gi;
+  for (const match of (text || '').matchAll(re)) {
+    const context = (text || '').slice(Math.max(0, match.index - 25), match.index + match[0].length + 25);
+    if (!/preferred|nice.to.have|our (?:company|team)|we have|founded/i.test(context)) years.push(Number(match[1]));
+  }
+  return years.length ? Math.max(...years) : null;
+}
 // Entry-level / junior friendly signals (never disqualify).
 const JUNIOR_RE = /\b(intern|internship|new.?grad|university.?grad|entry.?level|junior|associate|fresher|0.?[- ]?2\s*years|1\s*year|less than\s*2\s*years|0[- ]1\s*year)\b/i;
 
@@ -41,7 +66,8 @@ function skillOverlap(text) {
   const t = text.toLowerCase();
   const found = new Set();
   for (const s of PROFILE_SKILLS) {
-    if (t.includes(s.toLowerCase())) found.add(s);
+    const escaped = s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(?:^|[^a-z0-9])${escaped}(?=$|[^a-z0-9])`, 'i').test(t)) found.add(s);
   }
   return found;
 }
@@ -58,8 +84,8 @@ function experienceScore(title, description) {
   const t = (title || '').toLowerCase();
   const d = (description || '').toLowerCase();
   const combined = t + ' ' + d;
-  if (MIN_YEARS_RE.test(combined)) return 0; // explicit 3+ years minimum
-  if (JUNIOR_RE.test(combined)) return 25;
+  if (minimumYears(combined) > 2) return 0;
+  if (JUNIOR_RE.test(combined) || minimumYears(combined) !== null) return 25;
   if (/entry.?level|0.?[- ]?2|1 year|less than 2|fresher/i.test(combined)) return 25;
   // No explicit experience signal: neutral.
   return 12;
@@ -103,7 +129,7 @@ function salaryScore(description) {
  */
 function evaluate(job) {
   const title = job.role_title || job.title || '';
-  const description = job.description || job.notes || '';
+  const description = plainText(job.description || job.notes || '');
   const reasons = [];
 
   // ── Hard rejects ─────────────────────────────────────────────────────────
@@ -111,13 +137,24 @@ function evaluate(job) {
   if (!loc.eligible) {
     return { score: 0, reasons: [loc.reason], reject: true, rejectReason: loc.reason, bucket: loc.bucket, location: loc.location };
   }
-  if (SENIOR_TITLE_RE.test(title)) {
-    return { score: 0, reasons: ['Senior/staff/lead/manager role — exceeds <1 year experience'], reject: true, rejectReason: 'seniority_mismatch', bucket: loc.bucket, location: loc.location };
+  if (SENIOR_TITLE_RE.test(title) || ADVANCED_LEVEL_RE.test(title)) {
+    return { score: 0, reasons: ['Senior/staff/lead/manager title is outside the target level'], reject: true, rejectReason: 'seniority_mismatch', bucket: loc.bucket, location: loc.location };
   }
-  if (MIN_YEARS_RE.test((title + ' ' + description).toLowerCase())) {
-    return { score: 0, reasons: ['Requires 3+ years minimum experience'], reject: true, rejectReason: 'experience_minimum', bucket: loc.bucket, location: loc.location };
+  if (!TITLE_RE.test(title)) {
+    return { score: 0, reasons: ['Role title is outside the target engineering roles'], reject: true, rejectReason: 'role_mismatch', bucket: loc.bucket, location: loc.location };
   }
-  if (STACK_MISMATCH_RE.test((title + ' ' + description).toLowerCase())) {
+  // Reject pure frontend developer roles (no backend/full-stack signal in title).
+  if (FRONTEND_ONLY_RE.test(title) && !/backend|full.?stack|api|node|server/i.test(title)) {
+    return { score: 0, reasons: ['Pure frontend/UI developer role — not in target scope'], reject: true, rejectReason: 'frontend_only', bucket: loc.bucket, location: loc.location };
+  }
+  // Reject pure manual QA roles.
+  if (QA_MANUAL_RE.test(title)) {
+    return { score: 0, reasons: ['Pure manual QA/testing role — not in target scope (QA automation is fine)'], reject: true, rejectReason: 'manual_qa_only', bucket: loc.bucket, location: loc.location };
+  }
+  if (minimumYears(title + ' ' + description) > 2) {
+    return { score: 0, reasons: ['Requires more than 2 years of experience'], reject: true, rejectReason: 'experience_minimum', bucket: loc.bucket, location: loc.location };
+  }
+  if (STACK_MISMATCH_RE.test(title)) {
     return { score: 0, reasons: ['Primary stack not in profile (clear skill mismatch)'], reject: true, rejectReason: 'stack_mismatch', bucket: loc.bucket, location: loc.location };
   }
 
@@ -156,4 +193,10 @@ function evaluate(job) {
   };
 }
 
-module.exports = { evaluate, skillOverlap, titleScore, experienceScore, skillsScore, locationScore, salaryScore, classifyLocation };
+module.exports = { evaluate, skillOverlap, titleScore, experienceScore, skillsScore, locationScore, salaryScore, classifyLocation, minimumYears, isTargetTitle: (title) => {
+  if (!title) return false;
+  if (SENIOR_TITLE_RE.test(title) || ADVANCED_LEVEL_RE.test(title)) return false;
+  if (FRONTEND_ONLY_RE.test(title) && !/backend|full.?stack|api|node|server/i.test(title)) return false;
+  if (QA_MANUAL_RE.test(title)) return false;
+  return TITLE_RE.test(title);
+}};
