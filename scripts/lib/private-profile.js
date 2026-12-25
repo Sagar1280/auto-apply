@@ -153,6 +153,8 @@ function toFlat() {
     willingToRelocate: !!p.work_authorization.willing_to_relocate,
     noNoncompete: !!p.profile.no_noncompete,
     gender: p.profile.gender || null,
+    race: p.profile.race || null,
+    dialCode: p.profile.dial_code || 'in',
     cleanRecord: null,
 
     background: p.profile.background || '',

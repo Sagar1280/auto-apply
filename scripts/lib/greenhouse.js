@@ -419,25 +419,35 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
     //     flag is handled by the phone fill step, not here.
     const countryRe = /united states/i.test(profile.country) ? /united states|^usa$|u\.?s\.?a\.?/i : phraseRegex(profile.country);
     if (await isSelect(page, 'country')) {
-      // Skip if this is an iti phone-flag select (id starts with iti- or
-      // the visible options look like dial codes "+1", "+91", etc.).
-      const firstOpt = await page.evaluate(() => {
+      // Skip if the select is an intl-tel-input phone-flag dropdown.
+      // Detection: id contains "iti", OR the options look like dial codes
+      // (e.g. "+1 United States", "+91 India"), OR most options start with "+".
+      const countrySelInfo = await page.evaluate(() => {
         const s = document.getElementById('country');
-        return s && s.options[0] ? s.options[0].text : '';
-      }).catch(() => '');
-      if (/^\+\d/.test(firstOpt.trim())) {
-        // Phone-code select — skip; the phone step handles it.
-      } else {
+        if (!s) return null;
+        const id = s.id || '';
+        const opts = Array.from(s.options).slice(0, 5).map((o) => o.text.trim());
+        const looksLikeDialCodes = opts.filter((o) => /^\+\d/.test(o)).length >= 2;
+        return { id, opts, looksLikeDialCodes };
+      }).catch(() => null);
+
+      const isPhoneFlagSelect = countrySelInfo && (
+        /iti/i.test(countrySelInfo.id) ||
+        countrySelInfo.looksLikeDialCodes
+      );
+
+      if (!isPhoneFlagSelect) {
         const cval = await robustPickSelect(page, 'country', countryRe, { type: profile.country });
         if (cval) qa.push({ question: 'Country', answer: cval });
         else result.warnings.push('country_pick_failed');
       }
+      // else: phone-flag select — skip, the phone step sets the country flag
     }
 
-    await page.evaluate(() => {
+    await page.evaluate((countryCode) => {
       const iti = window.intlTelInputGlobals && window.intlTelInputGlobals.getInstance(document.querySelector('#phone'));
-      if (iti) iti.setCountry('us');
-    }).catch(() => {});
+      if (iti) iti.setCountry(countryCode);
+    }, profile.dialCode || 'in').catch(() => {});
     await sleep(300);
     await page.fill('#phone', profile.phone).catch(() => {});
     qa.push({ question: 'Phone', answer: profile.phone });
@@ -870,15 +880,22 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
     for (const [fid, re] of [
       ['gender', policy.genderOptionRe('gender') || /decline|don't wish|prefer not/i],
       ['hispanic_ethnicity', /decline|don't wish|prefer not|^No/i],
+      ['race', policy.raceOptionRe('race') || /decline|don't wish|prefer not/i],
       ['veteran_status', /don't wish|not a (protected )?veteran|decline|prefer not/i],
       ['disability_status', /do not want|don't wish|decline|prefer not|not to answer/i],
-    ]) { if (await page.locator(idSel(fid)).count() && await isSelect(page, fid)) await robustPickSelect(page, fid, re, { timeout: 8000 }); }
+    ]) { if (await page.locator(idSel(fid)).count() && await isSelect(page, fid)) await robustPickSelect(page, fid, re, { type: fid === 'gender' ? (profile.gender || '') : fid === 'race' ? (profile.race || '') : '', timeout: 8000 }); }
     for (const re of [/identify your race|what is your race|race\/?ethnicity|^race$/i, /gender identity/i, /sexual orientation/i]) {
       const id = await idByLabel(page, re);
-      if (id) await robustPickSelect(page, id, /decline|don't wish|prefer not|not to answer|do not wish/i, { timeout: 8000 });
+      if (id) {
+        // Race: pick "Asian" from profile; gender identity / sexual orientation: decline.
+        const isRace = /race|ethnicity/i.test(re.source);
+        const pickRe = isRace && policy.raceOptionRe('race')
+          ? policy.raceOptionRe('race')
+          : /decline|don't wish|prefer not|not to answer|do not wish/i;
+        await robustPickSelect(page, id, pickRe, { type: isRace && profile.race ? profile.race : '', timeout: 8000 });
+      }
     }
-    // Plain "Gender" field — answer Male from profile; don't conflate with
-    // "gender identity" (which stays declined above).
+    // Plain "Gender" field — answer Male from profile.
     const genderFieldId = await idByLabel(page, /^\s*gender\s*\*?\s*$/i);
     if (genderFieldId) {
       const gRe = policy.genderOptionRe('gender') || /decline|don't wish|prefer not/i;
