@@ -10,6 +10,7 @@ const path = require('path');
 
 const { evaluate } = require('../scripts/lib/matcher');
 const { classifyLocation } = require('../scripts/lib/location');
+const { ensureResume } = require('../scripts/lib/resume-source');
 const store = require('../server/lib/store');
 
 let tmpDir;
@@ -184,6 +185,22 @@ test('store: normalizeUrl keeps identifying query params', () => {
 test('store: normalizeKey lowercases and strips non-alphanum', () => {
   assert.equal(store.normalizeKey('Software  Engineer!'), 'softwareengineer');
   assert.equal(store.normalizeKey('QA Automation'), 'qaautomation');
+});
+
+test('resume: dry run can proceed without a resume, but live runs require one', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-apply-resume-'));
+  try {
+    assert.equal(ensureResume({}, { dryRun: true, root }), null);
+    assert.throws(() => ensureResume({}, { dryRun: false, root }), /No resume found/);
+
+    const source = path.join(root, 'source.pdf');
+    fs.writeFileSync(source, '%PDF-1.4 test');
+    const resumePath = ensureResume({ resume: source }, { dryRun: false, root });
+    assert.equal(resumePath, path.join(root, 'uploads', 'resume.pdf'));
+    assert.equal(fs.readFileSync(resumePath, 'utf8'), '%PDF-1.4 test');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // ── Application tracking (via store) ──────────────────────────────────────

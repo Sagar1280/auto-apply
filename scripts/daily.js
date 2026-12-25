@@ -29,10 +29,10 @@ const { applyAshbyRole } = require('./lib/ashby');
 const { applyGreenhouseRole } = require('./lib/greenhouse');
 const { applyLeverRole } = require('./lib/lever');
 const { applyGate } = require('./lib/gate');
+const { ensureResume } = require('./lib/resume-source');
 
 const ROOT = path.join(__dirname, '..');
 const RESUME_DIR = path.join(ROOT, 'uploads');
-const RESUME_PATH = path.join(RESUME_DIR, 'resume.pdf');
 
 const MAX_INDIA = Number(process.env.MAX_INDIA_APPLICATIONS || 5);
 const MAX_INTL = 0;   // International disabled — India only for now
@@ -53,25 +53,6 @@ function detectAts(url) {
 
 function companyKey(c) { return store.normalizeKey(c); }
 function roleKey(t) { return store.normalizeKey(t); }
-
-async function ensureResume(profile) {
-  fs.mkdirSync(RESUME_DIR, { recursive: true });
-  const configured = profile.resume && fs.existsSync(profile.resume) ? profile.resume
-    : (fs.existsSync(RESUME_PATH) ? RESUME_PATH : null);
-  if (!configured) {
-    // Last resort: any resume on the Desktop matching known names.
-    const candidates = [
-      path.join(ROOT, '..', '..', 'Desktop', 'Sagar_Murali_Resume.pdf'),
-      path.join(ROOT, '..', '..', 'Desktop', 'Sag_Res.pdf'),
-      path.join(ROOT, '..', '..', 'Desktop', 'CV.pdf'),
-    ];
-    const found = candidates.find((c) => fs.existsSync(c));
-    if (found) { fs.copyFileSync(found, RESUME_PATH); return RESUME_PATH; }
-    throw new Error('No resume found. Place your resume at uploads/resume.pdf or set resume.source in private/profile.json.');
-  }
-  if (configured !== RESUME_PATH) { fs.copyFileSync(configured, RESUME_PATH); }
-  return RESUME_PATH;
-}
 
 async function upsertProfile(flat) {
   let row = await store.prepare('SELECT id FROM profiles ORDER BY id ASC LIMIT 1').get();
@@ -123,9 +104,9 @@ async function run() {
 
   await store.initSchema();
   const flat = toFlat();
-  const resumePath = await ensureResume(flat);
-  flat.resume = resumePath;
-  flat.resumeFilename = path.basename(resumePath);
+  const resumePath = ensureResume(flat, { dryRun: DRY_RUN, root: ROOT });
+  flat.resume = resumePath || '';
+  flat.resumeFilename = resumePath ? path.basename(resumePath) : '';
   const profileId = await upsertProfile(flat);
   const policy = buildPolicy(flat);
   log(`Profile id=${profileId} resume=${resumePath}`);
@@ -217,8 +198,13 @@ async function run() {
   const ready = evaluations.filter((e) => !e.reject && e.score >= MIN_SCORE);
   const indiaReady = ready.filter((e) => e.bucket === 'india').sort((a, b) => b.score - a.score).slice(0, MAX_INDIA);
   const intlReady = ready.filter((e) => e.bucket === 'international').sort((a, b) => b.score - a.score).slice(0, MAX_INTL);
-  const selected = [...indiaReady, ...intlReady];
-  log(`Selected ${selected.length} job(s) to apply: India=${indiaReady.length} International=${intlReady.length}`);
+  let selected = [...indiaReady, ...intlReady];
+  const resumeUnavailable = DRY_RUN && !resumePath;
+  if (resumeUnavailable) {
+    log(`No resume available — skipping browser form checks for ${selected.length} selected job(s).`);
+    selected = [];
+  }
+  log(`Selected ${selected.length} job(s) to apply: India=${selected.filter((e) => e.bucket === 'india').length} International=${selected.filter((e) => e.bucket === 'international').length}`);
 
   // Mark Ready
   for (const e of selected) {
@@ -238,7 +224,9 @@ async function run() {
   const priorIntl = Number(prior.find((r) => r.bucket === 'international')?.n || 0);
   const results = [];
 
-  let { browser, ctx, persistent } = await connectBrowser();
+  let { browser, ctx, persistent } = selected.length
+    ? await connectBrowser()
+    : { browser: null, ctx: null, persistent: false };
   /** Reconnect after a crashed/closed context; returns true when usable again. */
   const ensureBrowser = async () => {
     try {
@@ -428,14 +416,14 @@ async function run() {
       await new Promise((r) => setTimeout(r, 1500));
     }
   } finally {
-    await closeBrowser({ browser, ctx, persistent });
+    if (browser || ctx) await closeBrowser({ browser, ctx, persistent });
   }
 
   // ── Report ──────────────────────────────────────────────────────────────
   const { execFile } = require('child_process');
   const reportPath = await generateReport({
     profileId, indiaDiscovered, intlDiscovered, indiaSubmitted, intlSubmitted, totalSubmitted,
-    results, evaluations, selected, dryRun: DRY_RUN,
+    results, evaluations, selected, dryRun: DRY_RUN, resumeUnavailable,
   });
 
   await store.prepare(`
@@ -454,7 +442,7 @@ async function run() {
 }
 
 async function generateReport(opts) {
-  const { profileId, indiaDiscovered, intlDiscovered, indiaSubmitted, intlSubmitted, totalSubmitted, results, evaluations, dryRun } = opts;
+  const { profileId, indiaDiscovered, intlDiscovered, indiaSubmitted, intlSubmitted, totalSubmitted, results, evaluations, dryRun, resumeUnavailable } = opts;
   const reportDir = path.join(ROOT, 'reports');
   fs.mkdirSync(reportDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
@@ -482,6 +470,7 @@ async function generateReport(opts) {
   lines.push(`  - International: ${intlSubmitted} / ${MAX_INTL}`);
   lines.push(`- Unfilled slots: India ${Math.max(0, MAX_INDIA - indiaSubmitted)} | International ${Math.max(0, MAX_INTL - intlSubmitted)}`);
   lines.push(`- Needs review: ${needsReview.length} | Failed: ${failed.length}`);
+  if (resumeUnavailable) lines.push('- Resume unavailable: skipped browser form checks; configure RESUME_BASE64 to run them.');
   lines.push('');
 
   lines.push('## Submitted Applications');
