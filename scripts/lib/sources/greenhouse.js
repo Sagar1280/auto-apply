@@ -21,11 +21,18 @@ async function fetchGreenhouse(token, companyName) {
   if (!r.ok) return { source: 'greenhouse', token, jobs: [], error: r.error };
   const data = r.data || {};
   const jobs = [];
-  for (const j of data.jobs || []) {
+  const listing = data.jobs || [];
+  console.log(`[greenhouse:${token}] fetching descriptions for ${listing.length} job(s)…`);
+  let fetched = 0;
+  for (const j of listing) {
     // The jobs list endpoint omits description; fetch each job detail.
     let description = j.content || j.description || '';
     if (!description && j.id) {
       description = await fetchGreenhouseJobDetail(token, j.id);
+    }
+    fetched++;
+    if (fetched % 10 === 0 || fetched === listing.length) {
+      console.log(`[greenhouse:${token}] ${fetched}/${listing.length} descriptions fetched`);
     }
     jobs.push({
       company: companyName || token,

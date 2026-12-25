@@ -22,12 +22,18 @@ async function fetchAshby(slug) {
   const data = r.data || {};
   const companyName = data?.jobs?.[0]?.organizationName || slug.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   const jobs = [];
-  for (const j of data.jobs || []) {
-    if (!j.isListed) continue;
+  const listed = (data.jobs || []).filter((j) => j.isListed);
+  console.log(`[ashby:${slug}] fetching descriptions for ${listed.length} job(s)…`);
+  let fetched = 0;
+  for (const j of listed) {
     // The job-board list endpoint returns empty descriptions; fetch each job detail.
     let description = j.description || '';
     if (!description && j.id) {
       description = await fetchAshbyJobDetail(slug, j.id);
+    }
+    fetched++;
+    if (fetched % 10 === 0 || fetched === listed.length) {
+      console.log(`[ashby:${slug}] ${fetched}/${listed.length} descriptions fetched`);
     }
     jobs.push({
       company: companyName,
