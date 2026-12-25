@@ -10,16 +10,20 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const { buildPolicy } = require('./lib/answers');
 const { toFlat } = require('./lib/private-profile');
 const { connectBrowser, closeBrowser } = require('./lib/browser');
+const { applyAshbyRole } = require('./lib/ashby');
 const { applyGreenhouseRole } = require('./lib/greenhouse');
+const { applyLeverRole } = require('./lib/lever');
 
 // ── Pick the role to test ────────────────────────────────────────────────────
 const ROLE = {
-  company: 'SuperApp',
-  role_title: 'Software Engineer, Full-Stack (Early Careers)',
-  title: 'Software Engineer, Full-Stack (Early Careers)',
-  url: 'https://job-boards.greenhouse.io/superapp/jobs/8829824002',
-  ats: 'greenhouse',
+  company: 'AiPrise',
+  role_title: 'Software Engineer I (Bangalore, India)',
+  title: 'Software Engineer I (Bangalore, India)',
+  url: 'https://jobs.ashbyhq.com/aiprise/3763c791-a387-4078-9ca4-00cbfbf9b1a6',
+  ats: 'ashby',
 };
+
+const DRY_RUN = !process.argv.includes('--live');
 
 async function run() {
   const flat = toFlat();
@@ -33,7 +37,7 @@ async function run() {
   const policy = buildPolicy(flat);
 
   console.log('\n═══════════════════════════════════════════════');
-  console.log(`DRY-RUN TEST: ${ROLE.company} — ${ROLE.title}`);
+  console.log(`${DRY_RUN ? 'DRY-RUN' : '🔴 LIVE'} TEST: ${ROLE.company} — ${ROLE.title}`);
   console.log(`URL: ${ROLE.url}`);
   console.log('═══════════════════════════════════════════════\n');
 
@@ -41,7 +45,16 @@ async function run() {
   let page;
   try {
     page = await ctx.newPage();
-    const result = await applyGreenhouseRole(page, ROLE, policy, { dryRun: true });
+    const applyFn = ROLE.ats === 'ashby' ? applyAshbyRole
+      : ROLE.ats === 'greenhouse' ? applyGreenhouseRole
+      : applyLeverRole;
+
+    const result = await applyFn(page, ROLE, policy, {
+      dryRun: DRY_RUN,
+      beforeSubmit: DRY_RUN ? undefined : async () => {
+        console.log('\n🔴 SUBMITTING NOW...\n');
+      },
+    });
 
     console.log('\n── RESULT ──────────────────────────────────────');
     console.log('Status    :', result.status);

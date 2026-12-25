@@ -36,23 +36,26 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Write private profile from secret
-        if: env.PROFILE_JSON != ''
         run: |
           mkdir -p private uploads reports
           printf '%s' "$PROFILE_JSON" | base64 -d > private/profile.json
         env:
           PROFILE_JSON: ${{ secrets.PROFILE_JSON }}
 
-      - name: Write resume from secret
-        if: env.RESUME_BASE64 != ''
+      # Resume is stored on the private-assets branch (not in secrets — too large).
+      - name: Fetch resume from private-assets branch
         run: |
           mkdir -p uploads
-          printf '%s' "$RESUME_BASE64" | base64 -d > uploads/resume.pdf
-        env:
-          RESUME_BASE64: ${{ secrets.RESUME_BASE64 }}
+          git fetch origin private-assets --depth=1
+          git show origin/private-assets:uploads/resume.pdf > uploads/resume.pdf
+          echo "Resume fetched: $(wc -c < uploads/resume.pdf) bytes"
 
-      - name: Write .env (non-secret config only)
-        run: cp .env.example .env
+      - name: Write .env with secrets
+        run: |
+          cp .env.example .env
+          echo "DEEPSEEK_API_KEY=$DEEPSEEK_API_KEY" >> .env
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
 
       - name: Run daily agent
         id: agent
@@ -68,7 +71,6 @@ jobs:
           fi
         env:
           PROFILE_JSON: ${{ secrets.PROFILE_JSON }}
-          RESUME_BASE64: ${{ secrets.RESUME_BASE64 }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ENABLE_LIVE_APPLY: ${{ vars.ENABLE_LIVE_APPLY || 'false' }}
