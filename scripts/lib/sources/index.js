@@ -14,6 +14,7 @@ const { fetchRemoteOK } = require('./remoteok');
 const { fetchRemotive } = require('./remotive');
 const { fetchJobicy } = require('./jobicy');
 const { fetchWeWorkRemotely } = require('./weworkremotely');
+const { isTargetTitle } = require('../matcher');
 
 const ROOT = path.join(__dirname, '..', '..', '..');
 
@@ -24,14 +25,15 @@ function loadJson(rel, fallback) {
 
 const boards = loadJson('config/boards.json', { filters: { relevant: '.*', disqualify: '^\s*$', usOnly: false }, ashby: [], greenhouse: {} });
 const sourcesCfg = loadJson('config/sources.json', { sources: {}, rate_limit_ms: 1200 });
+const indiaBoards = loadJson('config/india-boards.json', { ashby: {}, greenhouse: {}, lever: {} });
 
-const RELEVANT = new RegExp(boards.filters.relevant || '.*', 'i');
-const DISQUALIFY = new RegExp(boards.filters.disqualify || '^\s*$', 'i');
+function enabled(name) {
+  const src = sourcesCfg.sources?.[name];
+  return !!src && src.enabled !== false;
+}
 
 function titlePasses(title) {
-  if (!title) return false;
-  if (DISQUALIFY.test(title)) return false;
-  return RELEVANT.test(title);
+  return isTargetTitle(title);
 }
 
 /** Run one source safely (never let one source kill the whole run). */
@@ -41,13 +43,14 @@ async function safeRun(fn, label) {
 }
 
 async function runAshby() {
-  if (!sourcesCfg.sources?.ashby) return { source: 'ashby', jobs: [] };
+  if (!enabled('ashby')) return { source: 'ashby', jobs: [] };
   const out = [];
-  for (const slug of boards.ashby || []) {
+  const allBoards = { ...Object.fromEntries((boards.ashby || []).map((s) => [s, s])), ...indiaBoards.ashby };
+  for (const [slug, name] of Object.entries(allBoards)) {
     const r = await safeRun(() => fetchAshby(slug), `ashby/${slug}`);
     for (const j of r.jobs) {
-      j.source = 'ashby';
-      j.ats = j.ats || 'ashby';
+      j.company = j.company || name;
+      j.source = 'ashby'; j.ats = j.ats || 'ashby';
       if (titlePasses(j.role_title)) out.push(j);
     }
   }
@@ -55,13 +58,13 @@ async function runAshby() {
 }
 
 async function runGreenhouse() {
-  if (!sourcesCfg.sources?.greenhouse) return { source: 'greenhouse', jobs: [] };
+  if (!enabled('greenhouse')) return { source: 'greenhouse', jobs: [] };
   const out = [];
-  for (const [token, name] of Object.entries(boards.greenhouse || {})) {
+  const allBoards = { ...(boards.greenhouse || {}), ...indiaBoards.greenhouse };
+  for (const [token, name] of Object.entries(allBoards)) {
     const r = await safeRun(() => fetchGreenhouse(token, name), `greenhouse/${token}`);
     for (const j of r.jobs) {
-      j.source = 'greenhouse';
-      j.ats = j.ats || 'greenhouse';
+      j.source = 'greenhouse'; j.ats = j.ats || 'greenhouse';
       if (titlePasses(j.role_title)) out.push(j);
     }
   }
@@ -69,13 +72,15 @@ async function runGreenhouse() {
 }
 
 async function runLever() {
-  if (!sourcesCfg.sources?.lever) return { source: 'lever', jobs: [] };
+  if (!enabled('lever')) return { source: 'lever', jobs: [] };
   const out = [];
-  for (const board of sourcesCfg.sources.lever.boards || []) {
-    const r = await safeRun(() => fetchLever(board), `lever/${board}`);
+  const indiaLever = Object.entries(indiaBoards.lever || {});
+  const globalLever = (sourcesCfg.sources.lever?.boards || []).map((s) => [s, s]);
+  for (const [slug, name] of [...globalLever, ...indiaLever]) {
+    const r = await safeRun(() => fetchLever(slug), `lever/${slug}`);
     for (const j of r.jobs) {
-      j.source = 'lever';
-      j.ats = j.ats || 'lever';
+      if (indiaBoards.lever?.[slug]) j.company = name;
+      j.source = 'lever'; j.ats = j.ats || 'lever';
       if (titlePasses(j.role_title)) out.push(j);
     }
   }
@@ -83,65 +88,77 @@ async function runLever() {
 }
 
 async function runRemoteOK() {
-  if (!sourcesCfg.sources?.remoteok) return { source: 'remoteok', jobs: [] };
+  if (!enabled('remoteok')) return { source: 'remoteok', jobs: [] };
   const r = await safeRun(fetchRemoteOK, 'remoteok');
   const out = [];
-  for (const j of r.jobs) {
-    j.source = 'remoteok';
-    j.ats = j.ats || 'remoteok';
-    if (titlePasses(j.role_title)) out.push(j);
-  }
+  for (const j of r.jobs) { j.source = 'remoteok'; j.ats = j.ats || 'remoteok'; if (titlePasses(j.role_title)) out.push(j); }
   return { source: 'remoteok', jobs: out };
 }
 
 async function runRemotive() {
-  if (!sourcesCfg.sources?.remotive) return { source: 'remotive', jobs: [] };
+  if (!enabled('remotive')) return { source: 'remotive', jobs: [] };
   const out = [];
-  for (const cat of sourcesCfg.sources.remotive.categories || []) {
+  for (const cat of sourcesCfg.sources.remotive?.categories || []) {
     const r = await safeRun(() => fetchRemotive(cat), `remotive/${cat}`);
-    for (const j of r.jobs) {
-      j.source = 'remotive';
-      j.ats = j.ats || 'remotive';
-      if (titlePasses(j.role_title)) out.push(j);
-    }
+    for (const j of r.jobs) { j.source = 'remotive'; j.ats = j.ats || 'remotive'; if (titlePasses(j.role_title)) out.push(j); }
   }
   return { source: 'remotive', jobs: out };
 }
 
 async function runJobicy() {
-  if (!sourcesCfg.sources?.jobicy) return { source: 'jobicy', jobs: [] };
+  if (!enabled('jobicy')) return { source: 'jobicy', jobs: [] };
   const out = [];
-  for (const kw of sourcesCfg.sources.jobicy.keywords || []) {
+  for (const kw of sourcesCfg.sources.jobicy?.keywords || []) {
     const r = await safeRun(() => fetchJobicy(kw), `jobicy/${kw}`);
-    for (const j of r.jobs) {
-      j.source = 'jobicy';
-      j.ats = j.ats || 'jobicy';
-      if (titlePasses(j.role_title)) out.push(j);
-    }
+    for (const j of r.jobs) { j.source = 'jobicy'; j.ats = j.ats || 'jobicy'; if (titlePasses(j.role_title)) out.push(j); }
   }
   return { source: 'jobicy', jobs: out };
 }
 
 async function runWeWorkRemotely() {
-  if (!sourcesCfg.sources?.weworkremotely) return { source: 'weworkremotely', jobs: [] };
+  if (!enabled('weworkremotely')) return { source: 'weworkremotely', jobs: [] };
   const r = await safeRun(fetchWeWorkRemotely, 'weworkremotely');
   const out = [];
-  for (const j of r.jobs) {
-    j.source = 'weworkremotely';
-    j.ats = j.ats || 'weworkremotely';
-    if (titlePasses(j.role_title)) out.push(j);
-  }
+  for (const j of r.jobs) { j.source = 'weworkremotely'; j.ats = j.ats || 'weworkremotely'; if (titlePasses(j.role_title)) out.push(j); }
   return { source: 'weworkremotely', jobs: out };
 }
 
 const RUNNERS = [runAshby, runGreenhouse, runLever, runRemoteOK, runRemotive, runJobicy, runWeWorkRemotely];
 
+/** Search only the India-specific boards. */
+async function discoverIndiaJobs() {
+  const jobs = [], errors = [];
+  for (const [slug, company] of Object.entries(indiaBoards.ashby || {})) {
+    if (!enabled('ashby')) break;
+    try {
+      const r = await fetchAshby(slug);
+      if (r.error) errors.push({ board: `ashby/${slug}`, error: r.error });
+      for (const j of r.jobs) jobs.push({ ...j, company });
+    } catch (e) { errors.push({ board: `ashby/${slug}`, error: e.message }); }
+  }
+  for (const [token, company] of Object.entries(indiaBoards.greenhouse || {})) {
+    if (!enabled('greenhouse')) break;
+    try {
+      const r = await fetchGreenhouse(token, company);
+      if (r.error) errors.push({ board: `greenhouse/${token}`, error: r.error });
+      for (const j of r.jobs) jobs.push({ ...j, company });
+    } catch (e) { errors.push({ board: `greenhouse/${token}`, error: e.message }); }
+  }
+  for (const [slug, company] of Object.entries(indiaBoards.lever || {})) {
+    if (!enabled('lever')) break;
+    try {
+      const r = await fetchLever(slug);
+      if (r.error) errors.push({ board: `lever/${slug}`, error: r.error });
+      for (const j of r.jobs) jobs.push({ ...j, company });
+    } catch (e) { errors.push({ board: `lever/${slug}`, error: e.message }); }
+  }
+  return { jobs, errors };
+}
+
 /** Discover jobs from all enabled sources. Returns { jobs, bySource, errors }. */
 async function discoverJobs() {
   const results = await Promise.all(RUNNERS.map((fn) => fn()));
-  const jobs = [];
-  const bySource = {};
-  const errors = [];
+  const jobs = [], bySource = {}, errors = [];
   for (const r of results) {
     bySource[r.source] = { count: r.jobs.length, error: r.error };
     if (r.error) errors.push({ source: r.source, error: r.error });
@@ -150,4 +167,4 @@ async function discoverJobs() {
   return { jobs, bySource, errors };
 }
 
-module.exports = { discoverJobs, titlePasses, RUNNERS };
+module.exports = { discoverJobs, discoverIndiaJobs, titlePasses, RUNNERS };

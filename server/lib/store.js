@@ -181,7 +181,7 @@ const SCHEMA_SQLITE = `
     location TEXT, salary TEXT, match_score INTEGER NOT NULL, match_reasons TEXT,
     status TEXT DEFAULT 'Discovered' CHECK (status IN ('Discovered','Evaluated','Rejected','Ready','Submitted','Failed','Needs Review')),
     description TEXT, tailored_resume_path TEXT, resume_used TEXT,
-    applied_at DATETIME, application_id INTEGER REFERENCES applications(id),
+    applied_at DATETIME, submitted_at DATETIME, application_id INTEGER REFERENCES applications(id),
     rejection_reason TEXT, needs_review_reason TEXT,
     discovered_at DATETIME DEFAULT CURRENT_TIMESTAMP, evaluated_at DATETIME,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -252,7 +252,7 @@ const SCHEMA_PG = `
     location TEXT, salary TEXT, match_score INTEGER NOT NULL, match_reasons TEXT,
     status TEXT DEFAULT 'Discovered' CHECK (status IN ('Discovered','Evaluated','Rejected','Ready','Submitted','Failed','Needs Review')),
     description TEXT, tailored_resume_path TEXT, resume_used TEXT,
-    applied_at TIMESTAMP, application_id INTEGER REFERENCES applications(id),
+    applied_at TIMESTAMP, submitted_at TIMESTAMP, application_id INTEGER REFERENCES applications(id),
     rejection_reason TEXT, needs_review_reason TEXT,
     discovered_at TIMESTAMP DEFAULT NOW(), evaluated_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT NOW()
