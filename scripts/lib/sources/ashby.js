@@ -4,6 +4,17 @@
 
 const { fetchJson } = require('../fetch');
 
+// Fetch full description for a single Ashby job posting.
+async function fetchAshbyJobDetail(slug, jobId) {
+  const url = `https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(slug)}/job/${encodeURIComponent(jobId)}`;
+  const r = await fetchJson(url, { timeoutMs: 15000 });
+  if (!r.ok) return '';
+  const j = r.data || {};
+  // descriptionHtml → strip tags; description → plain text fallback
+  if (j.descriptionHtml) return j.descriptionHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  return j.description || '';
+}
+
 async function fetchAshby(slug) {
   const url = 'https://api.ashbyhq.com/posting-api/job-board/' + encodeURIComponent(slug);
   const r = await fetchJson(url, { timeoutMs: 20000 });
@@ -13,6 +24,11 @@ async function fetchAshby(slug) {
   const jobs = [];
   for (const j of data.jobs || []) {
     if (!j.isListed) continue;
+    // The job-board list endpoint returns empty descriptions; fetch each job detail.
+    let description = j.description || '';
+    if (!description && j.id) {
+      description = await fetchAshbyJobDetail(slug, j.id);
+    }
     jobs.push({
       company: companyName,
       role_title: j.title || '',
@@ -21,7 +37,7 @@ async function fetchAshby(slug) {
       source: 'ashby',
       location: j.location || '',
       raw_location: j.address?.postalAddress?.addressCountry || j.location || '',
-      description: j.description || '',
+      description,
     });
   }
   return { source: 'ashby', slug, jobs };
