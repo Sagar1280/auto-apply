@@ -70,6 +70,13 @@ async function evaluateJob(job) {
     `Description: ${(job.description || job.notes || '').slice(0, 6000)}`,
   ].join('\n');
 
+  // If there's no description, DeepSeek can't add signal — use rule-based only.
+  const hasDescription = (job.description || job.notes || '').trim().length > 100;
+  if (!hasDescription) {
+    rule.source = 'rule-based (no description to evaluate)';
+    return rule;
+  }
+
   const system = `You are a strict, honest job-evaluation agent. Compare the job description against the candidate profile and return ONLY a JSON object.
 
 Candidate profile (source of truth, never contradict): ${profileText}
@@ -112,7 +119,10 @@ Return JSON: { score, reject, rejectReason, reasons: string[], mandatorySkillsMi
   }
 
   // Merge: LLM refines score/reasons, but hard rejects from rules always win.
-  const score = Number.isInteger(parsed.score) ? parsed.score : rule.score;
+  // DeepSeek can RAISE the score or confirm a reject — it never lowers a
+  // passing rule-based score (prevents empty-description penalization).
+  const dsScore = Number.isInteger(parsed.score) ? parsed.score : rule.score;
+  const score = rule.reject ? 0 : Math.max(rule.score, dsScore);
   const reject = parsed.reject === true || rule.reject;
   const rejectReason = rule.rejectReason || parsed.rejectReason || null;
   const reasons = Array.isArray(parsed.reasons) ? parsed.reasons : rule.reasons;
