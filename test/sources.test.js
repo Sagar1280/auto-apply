@@ -70,3 +70,15 @@ test('daily.js applications mirror INSERT has one value per column', () => {
   const vals = m[2].split(',').length;
   assert.equal(vals, cols, `applications INSERT column/value mismatch: ${cols} columns vs ${vals} values`);
 });
+
+test('daily.js job_evaluations INSERTs have one value per column and store rejection_reason', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'daily.js'), 'utf8');
+  const matches = [...src.matchAll(/INSERT INTO job_evaluations \(([^)]+)\)\s*VALUES \(([^)]+)\)/g)];
+  assert.ok(matches.length >= 2, `expected job_evaluations INSERTs in daily.js, found ${matches.length}`);
+  for (const m of matches) {
+    const cols = m[1].split(',').map((s) => s.trim());
+    const vals = m[2].split(',').map((s) => s.trim());
+    assert.equal(vals.length, cols.length, `job_evaluations INSERT mismatch: ${cols.length} columns vs ${vals.length} values`);
+    assert.ok(cols.includes('rejection_reason'), 'job_evaluations INSERT must persist rejection_reason');
+  }
+});

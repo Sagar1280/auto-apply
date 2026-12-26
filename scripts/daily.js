@@ -1,14 +1,16 @@
 // Autonomous daily job-search and application agent.
 //
 // Flow:
-//   discover → dedupe → classify location → evaluate (match + DeepSeek) → rank
-//   → select up to 5 India + 5 international (score >= 60 by default) → tailor resume →
-//   apply (ATS engine + pre-submit gate + submission verification) → record
-//   → daily report.
+//   discover → dedupe → classify location → evaluate (rule-based resume
+//   match + optional DeepSeek advisory) → store every evaluation in the DB
+//   first → select up to 5 India roles with >=50% resume match and <=3 years
+//   required → apply (ATS engine + pre-submit gate + submission verification)
+//   → record → daily report.
 //
-// Runs once per day. --dry-run discovers/evaluates/ranks/tailors but does NOT
-// submit any application. Safe to run repeatedly; never applies twice to the
-// same job and never exceeds 5 India + 5 international + 10 total per day.
+// Runs once per day. --dry-run discovers/evaluates/ranks/fills forms but does
+// NOT submit any application. Safe to run repeatedly; never applies twice to
+// the same job and never exceeds 5 India applications per day. International
+// applications are disabled (MAX_INTL = 0).
 
 'use strict';
 
@@ -19,7 +21,7 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const store = require('../server/lib/store');
 const { discoverJobs } = require('./lib/sources');
 const { classifyLocation } = require('./lib/location');
-const { evaluate: evaluateJob } = require('./lib/matcher');
+const { evaluate: evaluateJob, MIN_RESUME_MATCH_PCT, MAX_EXPERIENCE_YEARS } = require('./lib/matcher');
 const { evaluateJob: deepseekEvaluate } = require('./lib/deepseek');
 const { tailorResume, extractText } = require('./lib/resume');
 const { buildPolicy } = require('./lib/answers');
@@ -37,7 +39,11 @@ const RESUME_PATH = path.join(RESUME_DIR, 'resume.pdf');
 const MAX_INDIA = Number(process.env.MAX_INDIA_APPLICATIONS || 5);
 const MAX_INTL = 0;   // International disabled — India only for now
 const MAX_TOTAL = MAX_INDIA;
-const MIN_SCORE = Number(process.env.MIN_MATCH_SCORE || 60);
+const configuredMinScore = Number(process.env.MIN_MATCH_SCORE);
+// The hard resume-match floor (50%) cannot be weakened by env configuration.
+const MIN_SCORE = Number.isFinite(configuredMinScore) && configuredMinScore > 0
+  ? Math.max(MIN_RESUME_MATCH_PCT, configuredMinScore)
+  : MIN_RESUME_MATCH_PCT;
 
 const DRY_RUN = process.argv.includes('--dry-run');
 const LIVE = !DRY_RUN;
@@ -107,12 +113,12 @@ async function alreadyProcessed(profileId, companyKey, roleKey, roleUrlKey) {
   // a NULL parameter in an OR branch (error 42P18).
   const ev = roleUrlKey
     ? await store.prepare(`
-        SELECT id, status, match_score AS score, bucket, match_reasons, location, description, submitted_at, applied_at FROM job_evaluations
+        SELECT id, status, match_score AS score, bucket, match_reasons, rejection_reason, location, description, submitted_at, applied_at FROM job_evaluations
         WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR role_url_key = ?)
         ORDER BY discovered_at DESC LIMIT 1
       `).get(profileId, companyKey, roleKey, roleUrlKey)
     : await store.prepare(`
-        SELECT id, status, match_score AS score, bucket, match_reasons, location, description, submitted_at, applied_at FROM job_evaluations
+        SELECT id, status, match_score AS score, bucket, match_reasons, rejection_reason, location, description, submitted_at, applied_at FROM job_evaluations
         WHERE profile_id = ? AND company_key = ? AND role_key = ?
         ORDER BY discovered_at DESC LIMIT 1
       `).get(profileId, companyKey, roleKey);
@@ -176,7 +182,7 @@ async function maybeBlockCompany(profileId, companyKey, companyName, failureNote
 }
 
 async function run() {
-  log(`=== Daily agent start === dryRun=${DRY_RUN} maxIndia=${MAX_INDIA} maxIntl=${MAX_INTL} maxTotal=${MAX_TOTAL} minScore=${MIN_SCORE}`);
+  log(`=== Daily agent start === dryRun=${DRY_RUN} maxIndia=${MAX_INDIA} maxIntl=${MAX_INTL} maxTotal=${MAX_TOTAL} minScore=${MIN_SCORE} (hard resume-match floor ${MIN_RESUME_MATCH_PCT}%)`);
   if (LIVE) log('WARNING: LIVE mode — applications will be submitted. Use --dry-run to review first.');
 
   await store.initSchema();
@@ -210,11 +216,20 @@ async function run() {
   // Eligible counts only: indiaDiscovered/intlDiscovered count jobs that passed
   // location classification; ineligibleDiscovered counts location/role skips.
   let indiaDiscovered = 0, intlDiscovered = 0, ineligibleDiscovered = 0;
+  const seenRoleKeys = new Set();
+  const seenUrlKeys = new Set();
 
   for (const raw of jobs) {
     const ck = companyKey(raw.company);
     const rk = roleKey(raw.role_title || raw.title);
     const ruk = store.normalizeUrl(raw.role_url || raw.url);
+    const roleDedupKey = `${ck}\u0000${rk}`;
+    if (seenRoleKeys.has(roleDedupKey) || (ruk && seenUrlKeys.has(ruk))) {
+      log(`DUPLICATE in discovery scan: ${raw.company} — ${raw.role_title || raw.title} — skipping`);
+      continue;
+    }
+    seenRoleKeys.add(roleDedupKey);
+    if (ruk) seenUrlKeys.add(ruk);
 
     // Company blocklist — skip silently, no DB record.
     if (flat.blockedCompanies && flat.blockedCompanies.includes(ck)) {
@@ -234,13 +249,37 @@ async function run() {
       // already set for that row (submitted_at / applied_at): the ATS may have
       // received the form before the error, so re-applying could duplicate it.
       const fenced = !!(existing.submitted_at || existing.applied_at);
-      if (['Ready', 'Evaluated', 'Failed'].includes(existing.status) && existing.score >= MIN_SCORE && !fenced) {
+      if (['Ready', 'Evaluated', 'Failed'].includes(existing.status) && !fenced) {
         const loc = classifyLocation(raw);
         const match = evaluateJob(raw);
-        if (loc.eligible && !match.reject) {
-          evaluations.push({ ...raw, ...match, id: existing.id, score: existing.score,
+        if (loc.eligible && !match.reject && match.score >= MIN_SCORE) {
+          // Refresh the stored evaluation with the current resume-match gate
+          // before selection (persisted before any browser/apply work).
+          await store.prepare(`
+            UPDATE job_evaluations
+            SET bucket = ?, location = ?, ats = ?, match_score = ?, match_reasons = ?,
+                rejection_reason = NULL, description = ?, evaluated_at = ${store.sqlNow}
+            WHERE id = ?
+          `).run(
+            loc.bucket, loc.location, raw.ats || null, match.score, JSON.stringify(match.reasons),
+            raw.description || raw.notes || '', existing.id
+          );
+          evaluations.push({ ...raw, ...match, id: existing.id,
             bucket: loc.bucket, location: loc.location, status: existing.status,
             companyKey: ck, roleKey: rk, roleUrlKey: ruk });
+        } else {
+          // Fresh evaluation no longer meets the current resume-match policy —
+          // refresh the stored row so stale scores cannot be selected/reported.
+          const why = match.rejectReason || (match.score < MIN_SCORE ? 'below_match_threshold' : 'rejected_by_evaluator');
+          await store.prepare(`
+            UPDATE job_evaluations
+            SET bucket = ?, location = ?, ats = ?, match_score = ?, match_reasons = ?,
+                status = 'Rejected', rejection_reason = ?, description = ?, evaluated_at = ${store.sqlNow}
+            WHERE id = ?
+          `).run(
+            loc.bucket, loc.location, raw.ats || null, match.score, JSON.stringify(match.reasons), why,
+            raw.description || raw.notes || '', existing.id
+          );
         }
         continue;
       }
@@ -249,6 +288,7 @@ async function run() {
       // is available. The stored description becomes non-empty, so it runs once.
       const staleEmptyDesc = existing.status === 'Rejected'
         && existing.bucket !== 'ineligible'
+        && !fenced
         && !(existing.description || '').trim()
         && !!(raw.description || raw.notes || '').trim();
       if (!staleEmptyDesc) continue;
@@ -262,7 +302,7 @@ async function run() {
         INSERT INTO job_evaluations (profile_id,company,role_title,role_url,company_key,role_key,role_url_key,ats,bucket,location,salary,match_score,match_reasons,status,rejection_reason,description,evaluated_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'Rejected',?,?,${store.sqlNow})
       `).run(
-        profileId, raw.company, raw.role_title || raw.title, raw.role_url || raw.url || null, ck, rk, ruk, raw.ats,
+        profileId, raw.company, raw.role_title || raw.title, raw.role_url || raw.url || null, ck, rk, ruk, raw.ats || null,
         loc.bucket, loc.location, null, 0, JSON.stringify([loc.reason]), loc.reason, raw.description || raw.notes || ''
       );
       ineligibleDiscovered++;
@@ -270,33 +310,28 @@ async function run() {
     }
 
     let match = evaluateJob(raw);
-    // DeepSeek refinement (falls back to rule-based if no key / failure).
+    // DeepSeek advisory (falls back to rule-based if no key / failure). It
+    // never raises the rule-based resume-match score, loosens hard gates, or
+    // changes bucket/location; it can add reasons or conservatively reject.
     try {
-      const ds = await deepseekEvaluate(raw);
-      if (ds.score != null) match.score = Math.min(100, Math.max(match.score, ds.score));
-      match.reasons = (ds.reasons || match.reasons).slice();
-      match.reject = match.reject || ds.reject === true;
-      match.rejectReason = match.rejectReason || ds.rejectReason;
-      if (ds.bucket) match.bucket = ds.bucket;
-      if (ds.mandatorySkillsMissing?.length) match.reasons.push('Mandatory skills missing: ' + ds.mandatorySkillsMissing.join(', '));
-      match.source = ds.source || match.source;
+      match = await deepseekEvaluate(raw, match);
     } catch (e) {
       log(`DeepSeek evaluation skipped for ${raw.company}: ${e.message}`);
     }
 
     const score = match.score;
-    const reject = match.reject || score < MIN_SCORE || loc.bucket === 'ineligible';
+    const reject = match.reject || loc.bucket === 'ineligible' || score < MIN_SCORE;
     const status = reject ? 'Rejected' : 'Evaluated';
+    const rejectReason = match.rejectReason || (reject ? (score < MIN_SCORE ? 'below_match_threshold' : 'rejected_by_evaluator') : null);
 
     const insertRes = await store.prepare(`
-      INSERT INTO job_evaluations (profile_id,company,role_title,role_url,company_key,role_key,role_url_key,ats,bucket,location,salary,match_score,match_reasons,status,description,evaluated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${store.sqlNow})${store.PG ? ' RETURNING id' : ''}
+      INSERT INTO job_evaluations (profile_id,company,role_title,role_url,company_key,role_key,role_url_key,ats,bucket,location,salary,match_score,match_reasons,status,rejection_reason,description,evaluated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${store.sqlNow})${store.PG ? ' RETURNING id' : ''}
     `).run(
-      profileId, raw.company, raw.role_title || raw.title, raw.role_url || raw.url || null, ck, rk, ruk, raw.ats,
-      loc.bucket, loc.location, null, score, JSON.stringify(match.reasons), status, raw.description || raw.notes || ''
+      profileId, raw.company, raw.role_title || raw.title, raw.role_url || raw.url || null, ck, rk, ruk, raw.ats || null,
+      loc.bucket, loc.location, null, score, JSON.stringify(match.reasons), status, rejectReason, raw.description || raw.notes || ''
     );
 
-    const rejectReason = match.rejectReason || (reject ? (score < MIN_SCORE ? 'below_match_threshold' : 'rejected_by_evaluator') : null);
     evaluations.push({ ...raw, ...match, reject, rejectReason, id: insertRes.lastInsertRowid, bucket: loc.bucket, location: loc.location, status, companyKey: ck, roleKey: rk, roleUrlKey: ruk });
     if (loc.bucket === 'india') indiaDiscovered++;
     else if (loc.bucket === 'international') intlDiscovered++;
@@ -304,7 +339,8 @@ async function run() {
 
   log(`Evaluated ${evaluations.length} job(s) (India eligible=${indiaDiscovered}, International eligible=${intlDiscovered}, ineligible skipped=${ineligibleDiscovered}).`);
 
-  // ── Select: up to 5 India + 5 international, score >= MIN_SCORE ─────────
+  // ── Select: up to MAX_INDIA India roles meeting the resume-match gate;
+  // international cap is 0. Evaluations were stored before selection. ───────
   const ready = evaluations.filter((e) => !e.reject && e.score >= MIN_SCORE);
   const indiaReady = ready.filter((e) => e.bucket === 'india').sort((a, b) => b.score - a.score).slice(0, MAX_INDIA);
   const intlReady = ready.filter((e) => e.bucket === 'international').sort((a, b) => b.score - a.score).slice(0, MAX_INTL);
@@ -610,6 +646,7 @@ async function generateReport(opts) {
   lines.push(`- Applications submitted: ${totalSubmitted} (cap ${MAX_TOTAL})`);
   lines.push(`  - India: ${indiaSubmitted} / ${MAX_INDIA}`);
   lines.push(`  - International: ${intlSubmitted} / ${MAX_INTL}`);
+  lines.push(`- Resume-match threshold: ${MIN_SCORE}% (hard floor ${MIN_RESUME_MATCH_PCT}%) | Max experience: ${MAX_EXPERIENCE_YEARS} years`);
   lines.push(`- Unfilled slots: India ${Math.max(0, MAX_INDIA - indiaSubmitted)} | International ${Math.max(0, MAX_INTL - intlSubmitted)}`);
   lines.push(`- Needs review: ${needsReview.length} | Failed: ${failed.length}${dryRun ? ` | Dry-run form fills OK: ${dryRunOk.length}` : ''}`);
   lines.push('');
@@ -617,7 +654,7 @@ async function generateReport(opts) {
   lines.push('## Submitted Applications');
   if (submitted.length) {
     for (const r of submitted) {
-      lines.push(`- **${r.company} — ${r.role_title}** (${r.bucket}, score ${r.score})`);
+      lines.push(`- **${r.company} — ${r.role_title}** (${r.bucket}, resume match ${r.score}%)`);
       lines.push(`  Location: ${r.location} | URL: ${r.role_url || r.url}`);
       lines.push(`  Resume: ${r.tailoredResume}`);
       if (r.warnings?.length) lines.push(`  Warnings: ${r.warnings.join('; ')}`);
@@ -628,7 +665,7 @@ async function generateReport(opts) {
   lines.push('## Needs Your Attention');
   if (needsReview.length) {
     for (const r of needsReview) {
-      lines.push(`- **${r.company} — ${r.role_title}** (${r.bucket}, score ${r.score})`);
+      lines.push(`- **${r.company} — ${r.role_title}** (${r.bucket}, resume match ${r.score}%)`);
       lines.push(`  URL: ${r.role_url || r.url} | Reason: ${r.note || 'unanswered form fields'}`);
       if (r.gateReasons) lines.push(`  Gate reasons: ${r.gateReasons.join('; ')}`);
     }
@@ -655,7 +692,7 @@ async function generateReport(opts) {
   lines.push('## Rejected Jobs (evaluation)');
   if (rejected.length) {
     for (const r of rejected.slice(0, 40)) {
-      lines.push(`- **${r.company} — ${r.role_title}** (${r.bucket}, score ${r.score})`);
+      lines.push(`- **${r.company} — ${r.role_title}** (${r.bucket}, resume match ${r.score}%)`);
       lines.push(`  Reason: ${(r.rejectReason || (r.reasons || []).join('; '))}`);
       lines.push(`  URL: ${r.role_url || r.url}`);
     }
@@ -663,17 +700,18 @@ async function generateReport(opts) {
   } else lines.push('(none)');
   lines.push('');
 
-  lines.push('## All Discovered & Evaluated Jobs');
+  lines.push('## All Evaluated Jobs (score = resume match %)');
   const all = [...evaluations].sort((a, b) => b.score - a.score);
   for (const e of all) {
     const mark = e.reject ? 'REJECTED' : (e.status === 'Submitted' ? 'SUBMITTED' : (e.status === 'Ready' ? 'READY' : e.status));
-    lines.push(`- ${mark} | ${e.bucket.padEnd(13)} | score ${String(e.score).padStart(3)} | ${e.company} — ${e.role_title} | ${e.location} | ${e.role_url || e.url}`);
+    lines.push(`- ${mark} | ${e.bucket.padEnd(13)} | resume match ${String(e.score).padStart(3)}% | ${e.company} — ${e.role_title} | ${e.location} | ${e.role_url || e.url}`);
   }
 
   fs.writeFileSync(reportPath, lines.join('\n'), 'utf8');
 
   const json = {
     date: new Date().toISOString().slice(0, 10), dryRun,
+    resumeMatchThreshold: MIN_SCORE, maxExperienceYears: MAX_EXPERIENCE_YEARS,
     indiaDiscovered, intlDiscovered, ineligibleDiscovered, indiaSubmitted, intlSubmitted, totalSubmitted,
     unfilledIndia: Math.max(0, MAX_INDIA - indiaSubmitted),
     unfilledInternational: Math.max(0, MAX_INTL - intlSubmitted),

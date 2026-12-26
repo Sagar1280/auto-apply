@@ -88,7 +88,7 @@ jobs:
           GMAIL_REFRESH_TOKEN: ${{ secrets.GMAIL_REFRESH_TOKEN }}
           GREENHOUSE_OTP_EMAIL: ${{ secrets.GREENHOUSE_OTP_EMAIL }}
           MAX_INDIA_APPLICATIONS: '5'
-          MIN_MATCH_SCORE: '60'
+          MIN_MATCH_SCORE: '50'
 
       - name: Upload daily report
         if: always()

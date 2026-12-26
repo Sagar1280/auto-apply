@@ -6,10 +6,15 @@
 // still works without an LLM. The LLM never makes legal / sponsorship /
 // demographic claims; those are always answered from the verified profile or
 // flagged Needs Review.
+//
+// Resume-match policy: the rule-based matcher computes the 0-100 resume-match
+// score from verified PROFILE.skills and applies every hard gate (location,
+// role family, seniority, <=3 years, >=50% match). DeepSeek is advisory only:
+// it may add reasons or conservatively reject a rule-eligible role, but it can
+// never raise the resume-match score, loosen a hard gate, or invent skills.
 
 'use strict';
 
-const fetch = globalThis.fetch;
 const matcher = require('./matcher');
 const { PROFILE } = require('./private-profile');
 
@@ -21,6 +26,7 @@ function apiKey() {
 }
 
 async function postJson(payload, timeoutMs = 30000) {
+  const fetch = globalThis.fetch;
   const key = apiKey();
   if (!key) return { ok: false, error: 'no_deepseek_api_key' };
   const controller = new AbortController();
@@ -49,16 +55,31 @@ async function postJson(payload, timeoutMs = 30000) {
 
 /**
  * Evaluate a job description against the verified profile.
- * Returns the same shape as matcher.evaluate, potentially refined by the LLM.
- * Never invents facts; on any failure falls back to rule-based matching.
+ * Returns the same shape as matcher.evaluate. Rule-based hard gates always
+ * win; the LLM can add factual reasons or conservatively reject, but never
+ * changes score, bucket/location, or raises a rejected rule result.
+ *
+ * @param {object} job
+ * @param {object} [ruleOverride] precomputed matcher.evaluate(job) result
  */
-async function evaluateJob(job) {
-  const rule = matcher.evaluate(job);
+async function evaluateJob(job, ruleOverride) {
+  const rule = ruleOverride || matcher.evaluate(job);
+
+  // Hard reject (including resume match <50%, >3 years, senior/PM, QA,
+  // frontend, non-India): final. Do not spend an LLM call and never loosen it.
+  if (rule.reject) {
+    return { ...rule, source: rule.source || 'rule-based' };
+  }
 
   const key = apiKey();
   if (!key) {
-    rule.source = 'rule-based (no API key)';
-    return rule;
+    return { ...rule, source: 'rule-based (no API key)' };
+  }
+
+  // If there's no description, DeepSeek can't add signal — use rule-based only.
+  const hasDescription = (job.description || job.notes || '').trim().length > 100;
+  if (!hasDescription) {
+    return { ...rule, source: 'rule-based (no description to evaluate)' };
   }
 
   const profileText = JSON.stringify(PROFILE, null, 2).slice(0, 4000);
@@ -70,27 +91,22 @@ async function evaluateJob(job) {
     `Description: ${(job.description || job.notes || '').slice(0, 6000)}`,
   ].join('\n');
 
-  // If there's no description, DeepSeek can't add signal — use rule-based only.
-  const hasDescription = (job.description || job.notes || '').trim().length > 100;
-  if (!hasDescription) {
-    rule.source = 'rule-based (no description to evaluate)';
-    return rule;
-  }
+  const system = `You are a strict, honest job-evaluation advisor. Compare the job description against the candidate profile and return ONLY a JSON object.
 
-  const system = `You are a strict, honest job-evaluation agent. Compare the job description against the candidate profile and return ONLY a JSON object.
+Candidate profile (source of truth, never contradict or invent facts): ${profileText}
 
-Candidate profile (source of truth, never contradict): ${profileText}
+The rule-based matcher ALREADY passed this role: India-eligible, target technical role family (SDE / AI engineer / backend / AI backend / automation / cloud), target level (not senior/staff/lead/manager/architect/PM), experience requirement up to 3 years, and resume match of at least ${matcher.MIN_RESUME_MATCH_PCT}% (${rule.score}% = ${rule.resumeMatch.matched.length}/${rule.resumeMatch.total} recognized skill families from the verified profile).
 
 Rules:
-- score: 0-100 integer. Prefer >=60 for relevant junior SDE/backend/fullstack/QA-automation/AI-automation roles.
-- The candidate has 6 months of experience and is open to relevant roles requiring up to 2 years. Exclude senior, staff, lead and management roles.
-- reject: true if the role requires more than 2 years, has senior responsibilities, a work authorization the candidate lacks, a mandatory skill the candidate plainly does not possess, or a location the candidate cannot work in.
-- Never assume "remote" means open to India unless it explicitly says so.
-- Never claim visa/work-authorization status beyond what's in the profile.
-- reasons: short, factual array.
-- mandatorySkillsMissing: skills clearly required but absent from profile.
+- Do NOT change score, bucket, location, or override the rule-based gates. score is fixed at ${rule.score}.
+- The candidate is early-career (verified profile years_of_experience: 0-1) and is open to relevant roles requiring up to 3 years of experience.
+- reject: true ONLY if the description clearly shows a mandatory requirement outside those gates: more than 3 years required, senior/lead/management responsibilities, work authorization/sponsorship the candidate lacks, or a mandatory skill the verified profile plainly does not possess. Never reject for preferred/nice-to-have skills or technologies the candidate can learn on the job.
+- Never assume "remote" means open to India unless explicitly stated.
+- Never claim visa/work-authorization status beyond what is in the profile.
+- reasons: concise factual array; do not repeat the full profile.
+- mandatorySkillsMissing: only skills explicitly required and absent from the verified profile.
 
-Return JSON: { score, reject, rejectReason, reasons: string[], mandatorySkillsMissing: string[], bucket: "india"|"international"|"ineligible", location, notes }`;
+Return JSON: { reject: boolean, rejectReason: string|null, reasons: string[], mandatorySkillsMissing: string[], notes: string }`;
 
   const user = `JOB:\n${jobText}`;
 
@@ -105,8 +121,7 @@ Return JSON: { score, reject, rejectReason, reasons: string[], mandatorySkillsMi
   });
 
   if (!result.ok) {
-    rule.source = 'rule-based (deepseek failed: ' + (result.error || '') + ')';
-    return rule;
+    return { ...rule, source: 'rule-based (deepseek failed: ' + (result.error || '') + ')' };
   }
 
   let parsed;
@@ -114,29 +129,35 @@ Return JSON: { score, reject, rejectReason, reasons: string[], mandatorySkillsMi
     const content = result.data.choices?.[0]?.message?.content || '{}';
     parsed = JSON.parse(content);
   } catch (e) {
-    rule.source = 'rule-based (deepseek unparseable: ' + e.message + ')';
-    return rule;
+    return { ...rule, source: 'rule-based (deepseek unparseable: ' + e.message + ')' };
   }
 
-  // Merge: LLM refines score/reasons, but hard rejects from rules always win.
-  // DeepSeek can RAISE the score or confirm a reject — it never lowers a
-  // passing rule-based score (prevents empty-description penalization).
-  const dsScore = Number.isInteger(parsed.score) ? parsed.score : rule.score;
-  const score = rule.reject ? 0 : Math.max(rule.score, dsScore);
-  const reject = parsed.reject === true || rule.reject;
-  const rejectReason = rule.rejectReason || parsed.rejectReason || null;
-  const reasons = Array.isArray(parsed.reasons) ? parsed.reasons : rule.reasons;
+  // Advisory merge: keep rule score/resumeMatch/bucket/location untouched.
+  // DeepSeek may add reasons or conservatively reject a passing rule result;
+  // it can never raise the score or loosen a hard gate.
+  const dsReject = parsed.reject === true;
+  const rejectReason = rule.rejectReason
+    || (dsReject ? (typeof parsed.rejectReason === 'string' && parsed.rejectReason.trim()
+      ? parsed.rejectReason.trim() : 'rejected_by_evaluator') : null);
+  const dsReasons = Array.isArray(parsed.reasons)
+    ? parsed.reasons.filter((r) => typeof r === 'string' && r.trim()).slice(0, 6).map((r) => r.trim())
+    : [];
+  const reasons = [...rule.reasons, ...dsReasons.map((r) => 'DeepSeek: ' + r)];
+  const mandatorySkillsMissing = Array.isArray(parsed.mandatorySkillsMissing)
+    ? parsed.mandatorySkillsMissing.filter((s) => typeof s === 'string' && s.trim()).slice(0, 8).map((s) => s.trim())
+    : [];
+  if (mandatorySkillsMissing.length) {
+    reasons.push('Mandatory skills missing: ' + mandatorySkillsMissing.join(', '));
+  }
 
   return {
-    score: Math.min(100, Math.max(0, score)),
+    ...rule,
     reasons,
-    reject,
+    reject: rule.reject || dsReject,
     rejectReason,
-    bucket: parsed.bucket || rule.bucket,
-    location: parsed.location || rule.location,
-    mandatorySkillsMissing: Array.isArray(parsed.mandatorySkillsMissing) ? parsed.mandatorySkillsMissing : [],
+    mandatorySkillsMissing,
     source: 'deepseek',
-    notes: parsed.notes || '',
+    notes: typeof parsed.notes === 'string' ? parsed.notes : '',
   };
 }
 

@@ -228,10 +228,21 @@ Set `DB_PATH` and `UPLOADS_DIR` to a mounted volume when deploying.
 The repo also includes an autonomous daily job-search and application agent
 (see `IMPLEMENTATION_PLAN.md` for the original design; the code is now in
 **India-only mode**). It discovers roles from public ATS job-board APIs,
-evaluates each against your verified profile (rule-based + DeepSeek), and
-applies to up to **5 India roles per day** (score >= 60), never re-applying to
-the same job. International applications are disabled (`MAX_INTL = 0`) and
-international job-board sources are switched off in `config/sources.json`.
+evaluates each against your verified profile (rule-based resume match plus
+optional DeepSeek advisory), and applies to up to **5 India roles per day**,
+never re-applying to the same job. A role must be India-based (or explicitly
+India-eligible remote), in the target technical families (SDE/software engineer
+including full-stack, AI/ML engineer, backend / AI backend, automation
+including QA Automation and SDET, cloud / DevOps / platform / SRE), require up
+to 3 years of experience, and match at least **50%** of the recognized skill
+families in its title/description against your verified `PROFILE.skills`.
+Leadership/PM roles, senior/advanced levels (SDE-3+, Engineer III+, lead,
+manager, architect), roles requiring more than 3 years, non-India roles, pure
+frontend/UI and manual QA roles are rejected. DeepSeek is advisory only: it can
+add reasons or reject conservatively, but it never raises the rule-based
+resume-match score or loosens a hard gate. International applications are
+disabled (`MAX_INTL = 0`) and international job-board sources are switched off
+in `config/sources.json`.
 
 ### Setup (one time, local)
 
@@ -250,7 +261,10 @@ For scheduled runs on GitHub Actions, configure these repository secrets:
 - `DATABASE_URL` — Supabase/Neon PostgreSQL URL (**required for live runs**;
   CI runners are ephemeral and without it dedup/daily-cap history is lost)
 - `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN` — optional;
-  auto-read Greenhouse email-verification codes
+  auto-read Greenhouse email-verification codes. Only emails from Greenhouse
+  sender domains with `internalDate` at/after the submit cutoff are accepted,
+  newest first (date-based Gmail `after:` query + client-side timestamp check,
+  so stale codes from earlier applications are ignored)
 - `GREENHOUSE_OTP_EMAIL` — optional, the inbox Greenhouse sends codes to (logging only)
 
 The resume is fetched from the `private-assets` branch (`uploads/resume.pdf`),
@@ -283,8 +297,16 @@ node scripts/find-india-roles.js
   explicit verified profile fields when set).
 - **No double-applies**: dedup on canonical URL + (company, role) with UNIQUE
   indexes; submission fence (`submitted_at`) is set before the submit click.
-- **Daily caps**: up to 5 India applications per day; failed/needs-review
-  attempts count toward the cap and are not retried by a later run.
+- **Daily caps**: up to 5 India applications per day; submitted or
+  needs-review attempts (submission fence set) count toward the cap and are
+  never retried. Unfenced `Ready`/`Evaluated`/`Failed` rows are re-evaluated
+  against the current policy before any retry, within the daily cap.
+- **Resume-match gate (>=50%)**: target India technical roles requiring up to
+  3 years of experience are eligible only when at least 50% of the recognized
+  skill families in the job title/description are present in verified
+  `PROFILE.skills`. There is no blind-apply bypass; location, role-family,
+  seniority and experience hard filters always apply (never senior/advanced/
+  leadership, never >3 years, never non-India, never pure frontend/manual QA).
 - **No secrets committed**: API keys, credentials, resume, profile, and browser
   sessions live in gitignored `private/`, `uploads/`, `.env`.
 
