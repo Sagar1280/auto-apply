@@ -74,6 +74,10 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ENABLE_LIVE_APPLY: ${{ vars.ENABLE_LIVE_APPLY || 'false' }}
+          GMAIL_CLIENT_ID: ${{ secrets.GMAIL_CLIENT_ID }}
+          GMAIL_CLIENT_SECRET: ${{ secrets.GMAIL_CLIENT_SECRET }}
+          GMAIL_REFRESH_TOKEN: ${{ secrets.GMAIL_REFRESH_TOKEN }}
+          GREENHOUSE_OTP_EMAIL: ${{ secrets.GREENHOUSE_OTP_EMAIL }}
           MAX_INDIA_APPLICATIONS: '5'
           MAX_INTL_APPLICATIONS: '0'
           MAX_TOTAL_APPLICATIONS: '5'

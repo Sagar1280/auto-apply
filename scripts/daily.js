@@ -131,9 +131,14 @@ async function alreadyProcessed(profileId, companyKey, roleKey, roleUrlKey) {
 // Transient reasons (network, timeout) are NOT blocked — they will be retried
 // next run via the existing 'Failed' status retry path.
 const TERMINAL_FAILURE_PATTERNS = [
-  { re: /security.?code.?required|SECURITY_CODE_REQUIRED/i, reason: 'Greenhouse email-verification code required; cannot fulfil on CI' },
-  { re: /closed_or_dup/i,                                    reason: 'Role is closed or already applied' },
-  { re: /unsupported_ats/i,                                   reason: 'ATS type not supported by any engine' },
+  // Only block security_code if Gmail auto-reader is NOT configured.
+  // If Gmail IS configured, the OTP is handled automatically — a timeout
+  // would be transient (email delay) and should be retried.
+  ...(!process.env.GMAIL_CLIENT_ID ? [
+    { re: /security.?code.?required|SECURITY_CODE_REQUIRED|security_code_timeout/i, reason: 'Greenhouse email-verification code required; cannot fulfil on CI (set GMAIL_* secrets to enable auto-read)' },
+  ] : []),
+  { re: /closed_or_dup/i,    reason: 'Role is closed or already applied' },
+  { re: /unsupported_ats/i,  reason: 'ATS type not supported by any engine' },
 ];
 
 async function maybeBlockCompany(profileId, companyKey, companyName, failureNote) {

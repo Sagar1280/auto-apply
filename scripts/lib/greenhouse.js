@@ -23,6 +23,7 @@
 const path = require('path');
 const fs = require('fs');
 const { resolveDropdown } = require('./deepseek');
+const { pollForOtp, isConfigured: gmailConfigured } = require('./gmail-otp');
 
 const SHOT_DIR = process.env.SHOT_DIR || path.join(__dirname, '..', '..', 'screenshots');
 // Private, gitignored drop file — never /tmp where other local users can read
@@ -1001,16 +1002,24 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
 
     if (secCode) {
       // Email-verification gate: Greenhouse emailed a code to the applicant.
-      // Poll the drop file — the user (or an outer tool) writes the code there.
+      // Try Gmail API first (auto); fall back to drop-file polling if not configured.
       const CODE_FILE = opts.codeFile || process.env.GH_CODE_FILE || DEFAULT_CODE_FILE;
-      fs.mkdirSync(path.dirname(CODE_FILE), { recursive: true });
-      try { fs.unlinkSync(CODE_FILE); } catch { /* absent is fine */ }
-      console.log(`SECURITY_CODE_REQUIRED — check ${profile.email} for the code and write it to ${CODE_FILE} (polling up to 360s)`);
+      const submittedAt = Date.now();
       let code = null;
-      for (let w = 0; w < 180; w++) {
-        await sleep(2000);
-        // Codes are ~8-char alphanumeric, case-sensitive.
-        try { const c = fs.readFileSync(CODE_FILE, 'utf8').trim(); if (/^[A-Za-z0-9]{4,12}$/.test(c)) { code = c; break; } } catch { /* not written yet */ }
+
+      if (gmailConfigured()) {
+        // Auto-read the OTP from Gmail — no manual intervention needed.
+        console.log(`SECURITY_CODE_REQUIRED — reading OTP automatically from Gmail…`);
+        code = await pollForOtp(submittedAt - 30000, 360000); // look 30s back in case of clock skew
+      } else {
+        // Fallback: manual drop-file (local dev or missing Gmail secrets).
+        fs.mkdirSync(path.dirname(CODE_FILE), { recursive: true });
+        try { fs.unlinkSync(CODE_FILE); } catch { /* absent is fine */ }
+        console.log(`SECURITY_CODE_REQUIRED — check ${profile.email} for the code and write it to ${CODE_FILE} (polling up to 360s)`);
+        for (let w = 0; w < 180; w++) {
+          await sleep(2000);
+          try { const c = fs.readFileSync(CODE_FILE, 'utf8').trim(); if (/^[A-Za-z0-9]{4,12}$/.test(c)) { code = c; break; } } catch { /* not written yet */ }
+        }
       }
       if (!code) {
         // The form POST already happened — record failed WITH submission
