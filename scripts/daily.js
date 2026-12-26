@@ -170,10 +170,15 @@ async function run() {
   const flat = toFlat();
 
   // Load dynamic company blocklist from DB (auto-blocked on previous failures).
-  const dbBlocked = await store.prepare(
-    "SELECT company_key, reason FROM company_policy WHERE profile_id = (SELECT id FROM profiles ORDER BY id ASC LIMIT 1) AND policy = 'blocked'"
-  ).all().catch(() => []);
-  const dbBlockedSet = new Set((dbBlocked || []).map((r) => r.companyKey || r.company_key));
+  let dbBlocked = [];
+  try {
+    dbBlocked = await store.prepare(
+      "SELECT company_key, reason FROM company_policy WHERE profile_id = (SELECT id FROM profiles ORDER BY id ASC LIMIT 1) AND policy = 'blocked'"
+    ).all() || [];
+  } catch (e) {
+    dbBlocked = [];
+  }
+  const dbBlockedSet = new Set(dbBlocked.map((r) => r.companyKey || r.company_key));
   if (dbBlocked.length) log(`DB-blocked companies (${dbBlocked.length}): ${[...dbBlockedSet].join(', ')}`);
   const resumePath = await ensureResume(flat);
   flat.resume = resumePath;
@@ -569,9 +574,14 @@ async function generateReport(opts) {
   lines.push('');
 
   // Auto-blocked companies (written to DB this run or in previous runs).
-  const autoBlocked = await store.prepare(
-    "SELECT company_key, reason FROM company_policy WHERE profile_id = ? AND policy = 'blocked' ORDER BY rowid DESC LIMIT 50"
-  ).all(profileId).catch(() => []);
+  let autoBlocked = [];
+  try {
+    autoBlocked = await store.prepare(
+      "SELECT company_key, reason FROM company_policy WHERE profile_id = ? AND policy = 'blocked' ORDER BY rowid DESC LIMIT 50"
+    ).all(profileId) || [];
+  } catch (e) {
+    autoBlocked = [];
+  }
   if (autoBlocked && autoBlocked.length) {
     lines.push('## Auto-Blocked Companies (will be skipped on future runs)');
     for (const b of autoBlocked) {
