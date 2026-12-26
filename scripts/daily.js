@@ -103,17 +103,31 @@ async function upsertProfile(flat) {
 }
 
 async function alreadyProcessed(profileId, companyKey, roleKey, roleUrlKey) {
-  const ev = await store.prepare(`
-    SELECT id, status, match_score AS score, bucket, match_reasons, location FROM job_evaluations
-    WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR (? IS NOT NULL AND role_url_key = ?))
-    ORDER BY discovered_at DESC LIMIT 1
-  `).get(profileId, companyKey, roleKey, roleUrlKey, roleUrlKey);
+  // Split into two queries to avoid PostgreSQL's inability to infer type of
+  // a NULL parameter in an OR branch (error 42P18).
+  const ev = roleUrlKey
+    ? await store.prepare(`
+        SELECT id, status, match_score AS score, bucket, match_reasons, location FROM job_evaluations
+        WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR role_url_key = ?)
+        ORDER BY discovered_at DESC LIMIT 1
+      `).get(profileId, companyKey, roleKey, roleUrlKey)
+    : await store.prepare(`
+        SELECT id, status, match_score AS score, bucket, match_reasons, location FROM job_evaluations
+        WHERE profile_id = ? AND company_key = ? AND role_key = ?
+        ORDER BY discovered_at DESC LIMIT 1
+      `).get(profileId, companyKey, roleKey);
   if (ev) return ev;
-  const app = await store.prepare(`
-    SELECT id AS application_id, status FROM applications
-    WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR (? IS NOT NULL AND role_url_key = ?))
-    LIMIT 1
-  `).get(profileId, companyKey, roleKey, roleUrlKey, roleUrlKey);
+  const app = roleUrlKey
+    ? await store.prepare(`
+        SELECT id AS application_id, status FROM applications
+        WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR role_url_key = ?)
+        LIMIT 1
+      `).get(profileId, companyKey, roleKey, roleUrlKey)
+    : await store.prepare(`
+        SELECT id AS application_id, status FROM applications
+        WHERE profile_id = ? AND company_key = ? AND role_key = ?
+        LIMIT 1
+      `).get(profileId, companyKey, roleKey);
   return app;
 }
 
@@ -333,7 +347,9 @@ async function run() {
       }
 
       // Dedup against applications table (defensive, per-run).
-      const already = await store.prepare(`SELECT id FROM applications WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR (? IS NOT NULL AND role_url_key = ?))`).get(profileId, e.companyKey, e.roleKey, e.roleUrlKey, e.roleUrlKey);
+      const already = e.roleUrlKey
+        ? await store.prepare(`SELECT id FROM applications WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR role_url_key = ?)`).get(profileId, e.companyKey, e.roleKey, e.roleUrlKey)
+        : await store.prepare(`SELECT id FROM applications WHERE profile_id = ? AND company_key = ? AND role_key = ?`).get(profileId, e.companyKey, e.roleKey);
       if (already) {
         log(`SKIP (already applied): ${e.company} — ${e.role_title}`);
         results.push({ ...e, outcome: 'skipped_applied' });
