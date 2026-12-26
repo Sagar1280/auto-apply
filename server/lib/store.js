@@ -24,19 +24,28 @@ let PG = false;
 if (process.env.DATABASE_URL) {
   const { Pool } = require('pg');
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+  // Rewrite SQLite-style `?` placeholders to PostgreSQL `$1`, `$2`, … so that
+  // all existing queries written with `?` work transparently on both backends.
+  function pgSql(sql) {
+    let i = 0;
+    return sql.replace(/\?/g, () => `$${++i}`);
+  }
+
   store = {
     prepare(sql) {
+      const pgQuery = pgSql(sql);
       return {
         async get(...params) {
-          const r = await pool.query(sql, params);
+          const r = await pool.query(pgQuery, params);
           return r.rows[0] || undefined;
         },
         async all(...params) {
-          const r = await pool.query(sql, params);
+          const r = await pool.query(pgQuery, params);
           return r.rows;
         },
         async run(...params) {
-          const r = await pool.query(sql, params);
+          const r = await pool.query(pgQuery, params);
           return {
             changes: r.rowCount,
             lastInsertRowid: r.rows[0] && r.rows[0].id,
