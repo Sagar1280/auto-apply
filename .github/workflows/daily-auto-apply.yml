@@ -67,7 +67,10 @@ jobs:
         # SQLite runner would forget every past application and daily count,
         # risking duplicate submissions and cap overruns across runs.
         run: |
-          if [ "${{ github.event.inputs.dry_run }}" = "false" ] && [ "${ENABLE_LIVE_APPLY}" = "true" ]; then
+          # Scheduled runs are live only when the explicit repository variable
+          # is enabled. Manual runs remain dry-run by default and require the
+          # dry_run=false input plus the same live-apply switch.
+          if { [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event.inputs.dry_run }}" = "false" ]; } && [ "${ENABLE_LIVE_APPLY}" = "true" ]; then
             if [ -z "${DATABASE_URL}" ]; then
               echo "::error::LIVE mode requires the DATABASE_URL secret (persistent PostgreSQL) so dedup and daily caps survive between CI runs. Refusing to submit."
               exit 1
