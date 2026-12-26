@@ -1,4 +1,6 @@
 // Gmail OTP reader — fetches Greenhouse security codes automatically.
+// Configure GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET / GMAIL_REFRESH_TOKEN (and
+// optionally GREENHOUSE_OTP_EMAIL, used only for log output).
 'use strict';
 
 const https = require('https');
@@ -6,7 +8,9 @@ const https = require('https');
 const CLIENT_ID     = process.env.GMAIL_CLIENT_ID;
 const CLIENT_SECRET = process.env.GMAIL_CLIENT_SECRET;
 const REFRESH_TOKEN = process.env.GMAIL_REFRESH_TOKEN;
-const OTP_INBOX     = process.env.GREENHOUSE_OTP_EMAIL || 'sagarmurali1204@gmail.com';
+// Sender domains Greenhouse uses for security-code emails.
+const OTP_SENDERS = ['greenhouse.io', 'greenhouse-mail.io'];
+const OTP_INBOX_LABEL = process.env.GREENHOUSE_OTP_EMAIL || 'the configured Gmail account';
 
 function isConfigured() {
   return !!(CLIENT_ID && CLIENT_SECRET && REFRESH_TOKEN);
@@ -71,19 +75,33 @@ function extractText(payload) {
 
 function extractOtp(text) {
   if (!text) return null;
-  let m = text.match(/(?:security code|verification code|your code)[^\w]*([A-Za-z0-9]{4,12})/i);
-  if (m) return m[1];
-  m = text.match(/^([A-Z0-9]{4,12})\s*$/m);
-  if (m) return m[1];
-  m = text.match(/code[:\s]+([A-Za-z0-9]{4,12})/i);
-  if (m) return m[1];
+  const clean = String(text).replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ');
+  // Must contain at least one digit so English words ("verification code
+  // information") are never mistaken for a code.
+  const codeLike = (s) => !!s && /[0-9]/.test(s) && s.length >= 4 && s.length <= 12;
+  // "Your security code is: 123456" / "verification code: AB12CD" / "your code - 1234"
+  let m = clean.match(/(?:security code|verification code|confirmation code|your code)\s*(?::|is|-|–)?\s*:?\s*([A-Za-z0-9]{4,12})\b/i);
+  if (m && codeLike(m[1])) return m[1];
+  // Standalone code on its own line (HTML-stripped plain text).
+  m = String(text).match(/^\s*([A-Z0-9]{4,8})\s*$/m);
+  if (m && codeLike(m[1])) return m[1];
+  // Generic "code: 123456" / "code is 123456".
+  m = clean.match(/\bcode\s*(?::|is)?\s*:?\s*([A-Za-z0-9]{4,12})\b/i);
+  if (m && codeLike(m[1])) return m[1];
   return null;
 }
 
-async function checkMessages(msgs, accessToken) {
+async function checkMessages(msgs, accessToken, afterTimestamp) {
   for (const msg of msgs) {
     try {
       const full = await gmailGet(`/gmail/v1/users/me/messages/${msg.id}?format=full`, accessToken);
+      // Skip stale emails from earlier applications/OTPs: Gmail's internalDate
+      // is when Google received the message (epoch ms).
+      const internal = Number(full.internalDate || 0);
+      if (afterTimestamp && internal && internal < afterTimestamp) {
+        console.log(`[gmail-otp] Skipping older message (${new Date(internal).toISOString()} < ${new Date(afterTimestamp).toISOString()})`);
+        continue;
+      }
       const subject = full.payload?.headers?.find((h) => h.name === 'Subject')?.value || '(no subject)';
       const from    = full.payload?.headers?.find((h) => h.name === 'From')?.value    || '(unknown)';
       console.log(`[gmail-otp] Checking: from="${from}" subject="${subject}"`);
@@ -94,7 +112,7 @@ async function checkMessages(msgs, accessToken) {
         await markRead(msg.id, accessToken).catch(() => {});
         return code;
       }
-      console.log(`[gmail-otp] No OTP in body (preview): ${text.slice(0, 150).replace(/\s+/g, ' ')}`);
+      console.log(`[gmail-otp] No OTP in body (${text.length} chars)`);
     } catch (e) {
       console.log('[gmail-otp] Error reading message:', e.message);
     }
@@ -108,10 +126,9 @@ async function pollForOtp(afterTimestamp, timeoutMs = 360000, pollIntervalMs = 5
     return null;
   }
 
-  const afterSec = Math.floor(afterTimestamp / 1000);
   const deadline = Date.now() + timeoutMs;
-  console.log(`[gmail-otp] Polling inbox for Greenhouse OTP (account: ${OTP_INBOX}, timeout: ${timeoutMs / 1000}s)`);
-  console.log(`[gmail-otp] Searching for emails after ${new Date(afterTimestamp).toISOString()}`);
+  console.log(`[gmail-otp] Polling inbox for Greenhouse OTP (account: ${OTP_INBOX_LABEL}, timeout: ${timeoutMs / 1000}s)`);
+  console.log(`[gmail-otp] Accepting emails received after ${new Date(afterTimestamp).toISOString()}`);
 
   let accessToken;
   try {
@@ -125,13 +142,13 @@ async function pollForOtp(afterTimestamp, timeoutMs = 360000, pollIntervalMs = 5
   let tokenRefreshedAt = Date.now();
   let pollCount = 0;
 
-  // Multiple search queries — broad to narrow, to handle edge cases where
-  // the email is marked read, comes from a subdomain, or has a different subject.
+  // Sender-restricted queries. Do NOT use Gmail's `after:<epoch>` operator —
+  // it expects a date (YYYY/MM/DD), not epoch seconds; freshness is enforced
+  // client-side with message.internalDate in checkMessages().
   const searchQueries = [
-    `from:no-reply@greenhouse.io after:${afterSec}`,
-    `from:greenhouse.io after:${afterSec}`,
-    `subject:security code after:${afterSec}`,
-    `subject:verify after:${afterSec} greenhouse`,
+    ...OTP_SENDERS.map((d) => `from:${d} subject:security code`),
+    ...OTP_SENDERS.map((d) => `from:${d} subject:verify`),
+    ...OTP_SENDERS.map((d) => `from:${d}`),
   ];
 
   while (Date.now() < deadline) {
@@ -143,11 +160,15 @@ async function pollForOtp(afterTimestamp, timeoutMs = 360000, pollIntervalMs = 5
     try {
       for (const q of searchQueries) {
         const list = await gmailGet(
-          `/gmail/v1/users/me/messages?q=${encodeURIComponent(q)}&maxResults=5`, accessToken
+          `/gmail/v1/users/me/messages?q=${encodeURIComponent(q)}&maxResults=10`, accessToken
         );
+        if (list.error) {
+          console.log(`[gmail-otp] Gmail query error for "${q}": ${list.error.message || JSON.stringify(list.error).slice(0, 200)}`);
+          continue;
+        }
         if (list.messages && list.messages.length > 0) {
           console.log(`[gmail-otp] Poll #${pollCount}: query "${q}" → ${list.messages.length} message(s)`);
-          const code = await checkMessages(list.messages, accessToken);
+          const code = await checkMessages(list.messages, accessToken, afterTimestamp);
           if (code) return code;
         }
       }
@@ -180,4 +201,4 @@ async function markRead(messageId, accessToken) {
   });
 }
 
-module.exports = { pollForOtp, isConfigured };
+module.exports = { pollForOtp, isConfigured, extractOtp, extractText };

@@ -18,7 +18,9 @@ env:
 jobs:
   daily-agent:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Discovery (~130 boards + detail fetches) + up to 5 applications, each of
+    # which may wait up to 6 minutes for a Greenhouse email OTP.
+    timeout-minutes: 180
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,10 +61,17 @@ jobs:
 
       - name: Run daily agent
         id: agent
-        # Dry run by default. Set ENABLE_LIVE_APPLY=true as a repo/environment
-        # secret to actually submit applications.
+        # Dry run by default. Live mode requires BOTH the manual input
+        # dry_run=false AND the repository variable ENABLE_LIVE_APPLY=true.
+        # Live mode also refuses to run without DATABASE_URL: an ephemeral
+        # SQLite runner would forget every past application and daily count,
+        # risking duplicate submissions and cap overruns across runs.
         run: |
           if [ "${{ github.event.inputs.dry_run }}" = "false" ] && [ "${ENABLE_LIVE_APPLY}" = "true" ]; then
+            if [ -z "${DATABASE_URL}" ]; then
+              echo "::error::LIVE mode requires the DATABASE_URL secret (persistent PostgreSQL) so dedup and daily caps survive between CI runs. Refusing to submit."
+              exit 1
+            fi
             echo "::notice::LIVE mode enabled — submitting applications"
             npm run daily
           else
@@ -79,8 +88,6 @@ jobs:
           GMAIL_REFRESH_TOKEN: ${{ secrets.GMAIL_REFRESH_TOKEN }}
           GREENHOUSE_OTP_EMAIL: ${{ secrets.GREENHOUSE_OTP_EMAIL }}
           MAX_INDIA_APPLICATIONS: '5'
-          MAX_INTL_APPLICATIONS: '0'
-          MAX_TOTAL_APPLICATIONS: '5'
           MIN_MATCH_SCORE: '60'
 
       - name: Upload daily report

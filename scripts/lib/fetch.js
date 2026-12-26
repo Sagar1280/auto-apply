@@ -23,7 +23,7 @@ async function rateLimitedFetch(url, { timeoutMs = 20000, headers = {} } = {}) {
       signal: controller.signal,
       headers: {
         'Accept': 'application/json, application/rss+xml, text/xml, */*',
-        'User-Agent': 'auto-apply-job-agent/1.0 (contact: sagarmurali2004@gmail.com)',
+        'User-Agent': 'auto-apply-job-agent/1.0',
         ...headers,
       },
     });

@@ -13,3 +13,5 @@ reports/
 .DS_Store
 *.log
 gh_seccode.txt
+gen_b64.ps1
+profile_b64.txt

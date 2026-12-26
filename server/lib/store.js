@@ -27,9 +27,23 @@ if (process.env.DATABASE_URL) {
 
   // Rewrite SQLite-style `?` placeholders to PostgreSQL `$1`, `$2`, … so that
   // all existing queries written with `?` work transparently on both backends.
+  // Skips `?` inside single-quoted string literals (e.g. 'why?') so those are
+  // never mistaken for placeholders.
   function pgSql(sql) {
-    let i = 0;
-    return sql.replace(/\?/g, () => `$${++i}`);
+    let i = 0, out = '', inSingle = false;
+    for (let k = 0; k < sql.length; k++) {
+      const ch = sql[k];
+      if (ch === "'") {
+        out += ch;
+        if (inSingle && sql[k + 1] === "'") { out += sql[k + 1]; k++; }
+        else inSingle = !inSingle;
+      } else if (ch === '?' && !inSingle) {
+        out += `$${++i}`;
+      } else {
+        out += ch;
+      }
+    }
+    return out;
   }
 
   store = {
@@ -284,6 +298,55 @@ const SCHEMA_PG = `
   CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT);
 `;
 
+// Columns added after the first release. `CREATE TABLE IF NOT EXISTS` does not
+// touch an existing table, so older SQLite/PostgreSQL databases (created by
+// server/db.js or an earlier commit) need explicit ADD COLUMN migrations.
+const COLUMN_MIGRATIONS = [
+  ['profiles', 'preferred_name', 'TEXT'],
+  ['profiles', 'website', 'TEXT'],
+  ['profiles', 'address_line1', 'TEXT'],
+  ['profiles', 'background', 'TEXT'],
+  ['profiles', 'positioning', 'TEXT'],
+  ['profiles', 'desired_compensation', 'TEXT'],
+  ['profiles', 'start_availability', 'TEXT'],
+  ['profiles', 'how_heard', 'TEXT'],
+  ['applications', 'ats', 'TEXT'],
+  ['applications', 'bucket', 'TEXT'],
+  ['applications', 'location', 'TEXT'],
+  ['applications', 'salary', 'TEXT'],
+  ['applications', 'match_score', 'INTEGER'],
+  ['applications', 'resume_used', 'TEXT'],
+  ['applications', 'confirmation', 'TEXT'],
+  ['job_evaluations', 'match_reasons', 'TEXT'],
+  ['job_evaluations', 'description', 'TEXT'],
+  ['job_evaluations', 'tailored_resume_path', 'TEXT'],
+  ['job_evaluations', 'resume_used', 'TEXT'],
+  ['job_evaluations', 'applied_at', 'TIMESTAMP'],
+  ['job_evaluations', 'submitted_at', 'TIMESTAMP'],
+  ['job_evaluations', 'application_id', 'INTEGER'],
+  ['job_evaluations', 'rejection_reason', 'TEXT'],
+  ['job_evaluations', 'needs_review_reason', 'TEXT'],
+  ['job_evaluations', 'evaluated_at', 'TIMESTAMP'],
+];
+
+async function ensureColumns() {
+  if (PG) {
+    for (const [table, col, type] of COLUMN_MIGRATIONS) {
+      await store.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${col} ${type}`);
+    }
+    return;
+  }
+  const existing = {};
+  for (const [table, col, type] of COLUMN_MIGRATIONS) {
+    if (!existing[table]) {
+      existing[table] = new Set(store.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name));
+    }
+    if (!existing[table].has(col)) {
+      store.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
+    }
+  }
+}
+
 async function initSchema() {
   const sql = PG ? SCHEMA_PG : SCHEMA_SQLITE;
   // SQLite: multiple statements separated by ;. PostgreSQL: run statement by
@@ -294,9 +357,8 @@ async function initSchema() {
   } else {
     store.exec(sql);
   }
+  await ensureColumns();
   // Seed company aliases.
-  const ins = store.prepare('INSERT OR IGNORE INTO company_alias (raw_key, canonical_key) VALUES (?, ?)');
-  // pg: $1,$2 — handle both.
   const SEED_ALIASES = [
     ['sierraai','sierra'],['blandai','bland'],['mistralai','mistral'],['modallabs','modal'],
     ['axiomco','axiom'],['convexdev','convex'],['perplexityai','perplexity'],['togetherai','together'],
@@ -305,6 +367,7 @@ async function initSchema() {
     const pin = store.prepare('INSERT INTO company_alias (raw_key, canonical_key) VALUES ($1, $2) ON CONFLICT (raw_key) DO NOTHING');
     for (const [raw, canon] of SEED_ALIASES) await pin.run(raw, canon);
   } else {
+    const ins = store.prepare('INSERT OR IGNORE INTO company_alias (raw_key, canonical_key) VALUES (?, ?)');
     for (const [raw, canon] of SEED_ALIASES) ins.run(raw, canon);
   }
 }

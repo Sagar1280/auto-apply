@@ -28,7 +28,7 @@ const { connectBrowser, closeBrowser } = require('./lib/browser');
 const { applyAshbyRole } = require('./lib/ashby');
 const { applyGreenhouseRole } = require('./lib/greenhouse');
 const { applyLeverRole } = require('./lib/lever');
-const { applyGate } = require('./lib/gate');
+const { applyGate, gateReasons } = require('./lib/gate');
 
 const ROOT = path.join(__dirname, '..');
 const RESUME_DIR = path.join(ROOT, 'uploads');
@@ -107,12 +107,12 @@ async function alreadyProcessed(profileId, companyKey, roleKey, roleUrlKey) {
   // a NULL parameter in an OR branch (error 42P18).
   const ev = roleUrlKey
     ? await store.prepare(`
-        SELECT id, status, match_score AS score, bucket, match_reasons, location FROM job_evaluations
+        SELECT id, status, match_score AS score, bucket, match_reasons, location, description, submitted_at, applied_at FROM job_evaluations
         WHERE profile_id = ? AND ((company_key = ? AND role_key = ?) OR role_url_key = ?)
         ORDER BY discovered_at DESC LIMIT 1
       `).get(profileId, companyKey, roleKey, roleUrlKey)
     : await store.prepare(`
-        SELECT id, status, match_score AS score, bucket, match_reasons, location FROM job_evaluations
+        SELECT id, status, match_score AS score, bucket, match_reasons, location, description, submitted_at, applied_at FROM job_evaluations
         WHERE profile_id = ? AND company_key = ? AND role_key = ?
         ORDER BY discovered_at DESC LIMIT 1
       `).get(profileId, companyKey, roleKey);
@@ -140,10 +140,9 @@ async function alreadyProcessed(profileId, companyKey, roleKey, roleUrlKey) {
 //   security_code_required  — Greenhouse email-verification; we can't fulfil it on CI
 //   closed_or_dup           — role is closed/already applied
 //   unsupported_ats         — ATS type the engine doesn't handle
-//   page_open_failed        — persistent browser crash for this role
 //
-// Transient reasons (network, timeout) are NOT blocked — they will be retried
-// next run via the existing 'Failed' status retry path.
+// Transient reasons (network, timeout, page_open_failed) are NOT blocked — they
+// will be retried next run via the existing 'Failed' status retry path.
 const TERMINAL_FAILURE_PATTERNS = [
   // Only block security_code if Gmail auto-reader is NOT configured.
   // If Gmail IS configured, the OTP is handled automatically — a timeout
@@ -208,7 +207,9 @@ async function run() {
 
   // ── Dedupe + classify + evaluate ────────────────────────────────────────
   const evaluations = [];
-  let indiaDiscovered = 0, intlDiscovered = 0;
+  // Eligible counts only: indiaDiscovered/intlDiscovered count jobs that passed
+  // location classification; ineligibleDiscovered counts location/role skips.
+  let indiaDiscovered = 0, intlDiscovered = 0, ineligibleDiscovered = 0;
 
   for (const raw of jobs) {
     const ck = companyKey(raw.company);
@@ -229,9 +230,11 @@ async function run() {
     const existing = await alreadyProcessed(profileId, ck, rk, ruk);
     if (existing) {
       // Retry Ready / Evaluated rows (never selected last run) and Failed rows
-      // (transient engine/network errors). Needs Review and Submitted stay
-      // blocked — deliberate no-reapply fences.
-      if (['Ready', 'Evaluated', 'Failed'].includes(existing.status) && existing.score >= MIN_SCORE) {
+      // (transient engine/network errors) — but NEVER if a submission fence was
+      // already set for that row (submitted_at / applied_at): the ATS may have
+      // received the form before the error, so re-applying could duplicate it.
+      const fenced = !!(existing.submitted_at || existing.applied_at);
+      if (['Ready', 'Evaluated', 'Failed'].includes(existing.status) && existing.score >= MIN_SCORE && !fenced) {
         const loc = classifyLocation(raw);
         const match = evaluateJob(raw);
         if (loc.eligible && !match.reject) {
@@ -239,8 +242,18 @@ async function run() {
             bucket: loc.bucket, location: loc.location, status: existing.status,
             companyKey: ck, roleKey: rk, roleUrlKey: ruk });
         }
+        continue;
       }
-      continue;
+      // Self-healing recovery: rows rejected when the source returned an empty
+      // description (the old Ashby bug) are re-evaluated once a real description
+      // is available. The stored description becomes non-empty, so it runs once.
+      const staleEmptyDesc = existing.status === 'Rejected'
+        && existing.bucket !== 'ineligible'
+        && !(existing.description || '').trim()
+        && !!(raw.description || raw.notes || '').trim();
+      if (!staleEmptyDesc) continue;
+      log(`RE-EVALUATING (previous description was empty): ${raw.company} — ${raw.role_title || raw.title}`);
+      await store.prepare('DELETE FROM job_evaluations WHERE id = ?').run(existing.id);
     }
 
     const loc = classifyLocation(raw);
@@ -252,7 +265,7 @@ async function run() {
         profileId, raw.company, raw.role_title || raw.title, raw.role_url || raw.url || null, ck, rk, ruk, raw.ats,
         loc.bucket, loc.location, null, 0, JSON.stringify([loc.reason]), loc.reason, raw.description || raw.notes || ''
       );
-      if (loc.bucket === 'india') indiaDiscovered++; else intlDiscovered++;
+      ineligibleDiscovered++;
       continue;
     }
 
@@ -283,11 +296,13 @@ async function run() {
       loc.bucket, loc.location, null, score, JSON.stringify(match.reasons), status, raw.description || raw.notes || ''
     );
 
-    evaluations.push({ ...raw, ...match, reject, rejectReason: match.rejectReason || (reject ? 'below_match_threshold' : null), id: insertRes.lastInsertRowid, bucket: loc.bucket, location: loc.location, status, companyKey: ck, roleKey: rk, roleUrlKey: ruk });
-    if (loc.bucket === 'india') indiaDiscovered++; else intlDiscovered++;
+    const rejectReason = match.rejectReason || (reject ? (score < MIN_SCORE ? 'below_match_threshold' : 'rejected_by_evaluator') : null);
+    evaluations.push({ ...raw, ...match, reject, rejectReason, id: insertRes.lastInsertRowid, bucket: loc.bucket, location: loc.location, status, companyKey: ck, roleKey: rk, roleUrlKey: ruk });
+    if (loc.bucket === 'india') indiaDiscovered++;
+    else if (loc.bucket === 'international') intlDiscovered++;
   }
 
-  log(`Evaluated ${evaluations.length} new job(s) (India eligible=${indiaDiscovered}, International eligible=${intlDiscovered}).`);
+  log(`Evaluated ${evaluations.length} job(s) (India eligible=${indiaDiscovered}, International eligible=${intlDiscovered}, ineligible skipped=${ineligibleDiscovered}).`);
 
   // ── Select: up to 5 India + 5 international, score >= MIN_SCORE ─────────
   const ready = evaluations.filter((e) => !e.reject && e.score >= MIN_SCORE);
@@ -381,9 +396,9 @@ async function run() {
       const ats = role.ats;
       if (!ats) {
         log(`SKIP (unsupported ATS): ${e.company} — ${e.role_title}`);
-        await store.prepare(`UPDATE job_evaluations SET status='Evaluated', rejection_reason='unsupported_ats' WHERE id = ?`).run(e.id);
+        await store.prepare(`UPDATE job_evaluations SET status='Failed', rejection_reason='unsupported_ats' WHERE id = ?`).run(e.id);
         await maybeBlockCompany(profileId, e.companyKey, e.company, 'unsupported_ats');
-        results.push({ ...e, outcome: 'skipped_unsupported_ats', reason: 'unsupported_ats' });
+        results.push({ ...e, outcome: 'failed', reason: 'unsupported_ats', note: 'unsupported_ats' });
         continue;
       }
 
@@ -435,9 +450,31 @@ async function run() {
           if (!engineResult) engineResult = { status: 'failed', note: 'engine_error:' + err.message, submitClicked: false, warnings: [] };
         }
         log(`DRY_RUN: ${e.company} — ${e.role_title} (${ats}) ${engineResult.status} ${engineResult.note || ''}`);
+        // Dry run must never create a no-reapply fence: keep status 'Ready' so
+        // the next live run can still apply. Still surface gate blockers and
+        // failures in the report exactly as a live run would see them.
         await store.prepare(`UPDATE job_evaluations SET status='Ready', tailored_resume_path=?, resume_used=?, match_reasons=? WHERE id = ?`)
           .run(tailoredPath, path.basename(tailoredPath), JSON.stringify(tailoring), e.id);
-        results.push({ ...e, outcome: 'dry_run', tailoredResume: tailoredPath, warnings: engineResult.warnings });
+        let dryOutcome = 'dry_run';
+        let dryNote = engineResult.note || '';
+        let dryGateReasons;
+        if (engineResult.status === 'needs_review') {
+          dryOutcome = 'needs_review';
+          dryGateReasons = engineResult.gateReasons || gateReasons(engineResult);
+          dryNote = engineResult.note || ('needs_review:' + (dryGateReasons || []).join('; '));
+        } else if (engineResult.status === 'failed') {
+          dryOutcome = 'failed';
+        } else {
+          // Engines only run the pre-submit gate in LIVE mode; evaluate the
+          // same blockers here so the dry-run report shows what would stop it.
+          const blocking = gateReasons(engineResult);
+          if (blocking.length) {
+            dryOutcome = 'needs_review';
+            dryGateReasons = blocking;
+            dryNote = 'gate_would_block: ' + blocking.join('; ');
+          }
+        }
+        results.push({ ...e, outcome: dryOutcome, note: dryNote, gateReasons: dryGateReasons, tailoredResume: tailoredPath, shot: engineResult.shot, warnings: engineResult.warnings });
         await page.close().catch(() => {});
         continue;
       }
@@ -496,18 +533,24 @@ async function run() {
 
       // Mirror into applications (permanent record + dedup).
       try {
-        await store.prepare(`
+        // 17 columns → 16 `?` params + created_at expression. (A missing `?`
+        // here previously made every insert fail silently under an empty catch.)
+        const appRes = await store.prepare(`
           INSERT INTO applications (profile_id,company,role_title,role_url,company_key,role_key,role_url_key,ats,bucket,location,salary,match_score,resume_used,status,notes,qa_json,created_at)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${store.sqlNow})
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${store.sqlNow})${store.PG ? ' RETURNING id' : ''}
         `).run(
           profileId, e.company, e.role_title || e.title, e.role_url || e.url, e.companyKey, e.roleKey, e.roleUrlKey, e.ats,
           e.bucket, e.location, null, e.score, path.basename(tailoredPath), appStatus, note, JSON.stringify(engineResult.warnings || [])
         );
+        if (appRes && appRes.lastInsertRowid) {
+          try { await store.prepare('UPDATE job_evaluations SET application_id = ? WHERE id = ?').run(appRes.lastInsertRowid, e.id); }
+          catch (linkErr) { log(`WARN: could not link application_id for ${e.company}: ${linkErr.message}`); }
+        }
       } catch (e2) {
-        // duplicate index — already recorded; ignore.
+        log(`ERROR: applications mirror insert failed for ${e.company} — ${e.role_title}: ${e2.message}`);
       }
 
-      results.push({ ...e, outcome, tailoredResume: tailoredPath, shot: engineResult.shot, warnings: engineResult.warnings });
+      results.push({ ...e, outcome, note, gateReasons: engineResult.gateReasons, tailoredResume: tailoredPath, shot: engineResult.shot, warnings: engineResult.warnings });
       await page.close().catch(() => {});
       await new Promise((r) => setTimeout(r, 1500));
     }
@@ -518,7 +561,7 @@ async function run() {
   // ── Report ──────────────────────────────────────────────────────────────
   const { execFile } = require('child_process');
   const reportPath = await generateReport({
-    profileId, indiaDiscovered, intlDiscovered, indiaSubmitted, intlSubmitted, totalSubmitted,
+    profileId, indiaDiscovered, intlDiscovered, ineligibleDiscovered, indiaSubmitted, intlSubmitted, totalSubmitted,
     results, evaluations, selected, dryRun: DRY_RUN,
   });
 
@@ -533,12 +576,11 @@ async function run() {
 
   log(`=== Daily agent complete === submitted: India=${indiaSubmitted} International=${intlSubmitted} Total=${totalSubmitted} ===`);
   log(`Report: ${reportPath}`);
-
-  process.exit(totalSubmitted === 0 && LIVE ? 0 : 0);
+  process.exit(0);
 }
 
 async function generateReport(opts) {
-  const { profileId, indiaDiscovered, intlDiscovered, indiaSubmitted, intlSubmitted, totalSubmitted, results, evaluations, dryRun } = opts;
+  const { profileId, indiaDiscovered, intlDiscovered, ineligibleDiscovered = 0, indiaSubmitted, intlSubmitted, totalSubmitted, results, evaluations, dryRun } = opts;
   const reportDir = path.join(ROOT, 'reports');
   fs.mkdirSync(reportDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
@@ -548,8 +590,11 @@ async function generateReport(opts) {
   const submitted = results.filter((r) => r.outcome === 'submitted');
   const needsReview = results.filter((r) => r.outcome === 'needs_review');
   const failed = results.filter((r) => r.outcome === 'failed');
+  const dryRunOk = results.filter((r) => r.outcome === 'dry_run');
   const rejected = evaluations.filter((e) => e.reject);
-  const discoveredAll = evaluations.length + rejected.length;
+  // `evaluations` holds every eligible job evaluated this run (including the
+  // rejected ones) — do NOT add rejected.length again.
+  const discoveredAll = evaluations.length;
 
   const lines = [];
   lines.push('# Daily Job Application Report');
@@ -557,15 +602,16 @@ async function generateReport(opts) {
   lines.push(`Mode: ${dryRun ? 'DRY RUN (no submissions)' : 'LIVE'}`);
   lines.push('');
   lines.push('## Summary');
-  lines.push(`- Jobs discovered (eligible): ${discoveredAll}`);
+  lines.push(`- Jobs eligible for evaluation: ${discoveredAll}`);
   lines.push(`  - India eligible: ${indiaDiscovered}`);
   lines.push(`  - International eligible: ${intlDiscovered}`);
+  lines.push(`- Skipped (ineligible location/role): ${ineligibleDiscovered}`);
   lines.push(`- Jobs rejected (evaluation): ${rejected.length}`);
   lines.push(`- Applications submitted: ${totalSubmitted} (cap ${MAX_TOTAL})`);
   lines.push(`  - India: ${indiaSubmitted} / ${MAX_INDIA}`);
   lines.push(`  - International: ${intlSubmitted} / ${MAX_INTL}`);
   lines.push(`- Unfilled slots: India ${Math.max(0, MAX_INDIA - indiaSubmitted)} | International ${Math.max(0, MAX_INTL - intlSubmitted)}`);
-  lines.push(`- Needs review: ${needsReview.length} | Failed: ${failed.length}`);
+  lines.push(`- Needs review: ${needsReview.length} | Failed: ${failed.length}${dryRun ? ` | Dry-run form fills OK: ${dryRunOk.length}` : ''}`);
   lines.push('');
 
   lines.push('## Submitted Applications');
@@ -593,7 +639,7 @@ async function generateReport(opts) {
   let autoBlocked = [];
   try {
     autoBlocked = await store.prepare(
-      "SELECT company_key, reason FROM company_policy WHERE profile_id = ? AND policy = 'blocked' ORDER BY rowid DESC LIMIT 50"
+      "SELECT company_key, reason FROM company_policy WHERE profile_id = ? AND policy = 'blocked' ORDER BY company_key LIMIT 50"
     ).all(profileId) || [];
   } catch (e) {
     autoBlocked = [];
@@ -628,10 +674,10 @@ async function generateReport(opts) {
 
   const json = {
     date: new Date().toISOString().slice(0, 10), dryRun,
-    indiaDiscovered, intlDiscovered, indiaSubmitted, intlSubmitted, totalSubmitted,
+    indiaDiscovered, intlDiscovered, ineligibleDiscovered, indiaSubmitted, intlSubmitted, totalSubmitted,
     unfilledIndia: Math.max(0, MAX_INDIA - indiaSubmitted),
     unfilledInternational: Math.max(0, MAX_INTL - intlSubmitted),
-    submitted, needsReview, failed, rejected,
+    submitted, needsReview, failed, rejected, dryRunOk,
   };
   fs.writeFileSync(jsonPath, JSON.stringify(json, null, 2), 'utf8');
 

@@ -34,76 +34,13 @@ function loadProfile() {
     const decoded = Buffer.from(encoded, 'base64').toString('utf8');
     return safeParse(decoded, 'PROFILE_JSON env var');
   }
-  // 3) Minimal fallback derived from the resume — verified facts only.
-  return {
-    identity: {
-      first_name: 'Sagar', last_name: 'Murali',
-      email: 'sagarmurali2004@gmail.com', phone: '+91 78921 88638',
-      linkedin: 'https://linkedin.com/in/sagar-m-138334266',
-      github: 'https://github.com/sagarmurali',
-    },
-    location: { city: '', state: '', country: 'India' },
-    employment: {
-      currently_employed: 1, current_employer: 'IndusInd Bank',
-      current_title: 'Management Trainee', years_of_experience: '0-1',
-      start_availability: 'Immediately',
-    },
-    education: {
-      school: 'National Institute of Technology Karnataka (NITK), Surathkal',
-      school_aliases: [
-        'National Institute of Technology Karnataka',
-        'National Institute of Technology Karnataka Surathkal',
-        'NITK Surathkal',
-        'NIT Karnataka',
-        'National Institute of Technology, Karnataka',
-      ],
-      degree: 'B.Tech',
-      degree_aliases: [
-        'Bachelor of Technology',
-        "Bachelor's Degree",
-        'Bachelor of Technology (B.Tech)',
-        'B.Tech.',
-        'BTech',
-        'Bachelor of Engineering (B.E.)',
-        'B.E.',
-      ],
-      discipline: 'Electronics and Communication Engineering',
-      discipline_aliases: [
-        'Electronics & Communication Engineering',
-        'Electronics and Communication',
-        'Electrical and Electronics Engineering',
-        'Electronics Engineering',
-        'Electronics & Communication',
-        'ECE',
-      ],
-      edu_start_year: '2022', edu_end_year: '2026',
-    },
-    work_authorization: {
-      work_authorized: 1, needs_sponsorship: 1, visa_status: 'other',
-      sponsorship_note: 'Indian citizen based in India. Authorized to work in India without sponsorship. International roles require explicit India-eligible remote or visa sponsorship.',
-      willing_to_relocate: 1,
-    },
-    profile: {
-      is_student: 0, over_18: 1, no_noncompete: 1,
-      desired_compensation: 'Above ₹12 LPA (current CTC ₹12 LPA); open to discussion based on the full role and total compensation.',
-      how_heard: 'Company career page',
-      background: 'Management Trainee at IndusInd Bank (<1 year). Built AI-powered agents and Playwright automation frameworks. B.Tech ECE, NITK Surathkal (2022–2026). Skills: Java, JavaScript, TypeScript, Node.js, Playwright, AI agents, MCP, CI/CD, REST APIs, MySQL, PostgreSQL.',
-      positioning: 'Java and JavaScript/TypeScript backend engineer with AI agent (LangChain, RAG, MCP) and Playwright automation experience. Targeting SDE 1 / Backend / Full Stack / QA Automation / AI Automation Engineer roles.',
-    },
-    skills: {
-      languages: ['Java','JavaScript','TypeScript','Python','C++','SQL'],
-      backend: ['Node.js','Express.js','Fastify','Spring Boot','REST APIs','WebSockets'],
-      frontend: ['React','Next.js'],
-      ai: ['LLMs','Agentic RAG','LangChain','AI Agents','Model Context Protocol (MCP)'],
-      databases: ['MySQL','PostgreSQL','Elasticsearch'],
-      testing_automation: ['Playwright','Insomnia','JMeter'],
-      devops: ['Git','GitHub','Maven','Jenkins','Kibana'],
-      cs: ['Data Structures and Algorithms','OOP','Operating Systems','DBMS','System Design','Multithreading'],
-    },
-    salary: { current_ctc_inr_lpa: 12, preference_inr_lpa: 12 },
-    resume: { source: path.join(ROOT, 'uploads', 'resume.pdf') },
-    _fallback: true,
-  };
+  // 3) Fail closed. The verified profile is private (gitignored / secret) and
+  // must never be hardcoded here — a committed fallback would leak personal
+  // contact details and could submit applications with stale facts.
+  throw new Error(
+    'private-profile: no verified profile found. Create private/profile.json (local, gitignored) or set PROFILE_JSON (base64, CI secret). ' +
+    'Run `npm run setup:private` for a template.'
+  );
 }
 
 const PROFILE = loadProfile();

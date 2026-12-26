@@ -14,7 +14,7 @@ const path = require('path');
 
 const store = require('../server/lib/store');
 
-const ROOT = path.join(__dirname, '..', '..');
+const ROOT = path.join(__dirname, '..');
 const REPORT_DIR = path.join(ROOT, 'reports');
 
 function fmtDate(d) { return new Date(d).toISOString().slice(0, 10); }

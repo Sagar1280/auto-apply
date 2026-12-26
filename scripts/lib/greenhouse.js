@@ -965,6 +965,7 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
     // detach the button mid-click. Re-locate + retry, then raw DOM click.
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
     await sleep(400);
+    const submitClickedAt = Date.now();
     for (let attempt = 0; attempt < 4 && !result.submitClicked; attempt++) {
       const submit = page.locator('button[type="submit"]').first();
       try { await submit.scrollIntoViewIfNeeded({ timeout: 5000 }); } catch { /* retried */ }
@@ -1004,13 +1005,14 @@ async function applyGreenhouseRole(page, role, policy, opts = {}) {
       // Email-verification gate: Greenhouse emailed a code to the applicant.
       // Try Gmail API first (auto); fall back to drop-file polling if not configured.
       const CODE_FILE = opts.codeFile || process.env.GH_CODE_FILE || DEFAULT_CODE_FILE;
-      const submittedAt = Date.now();
       let code = null;
 
       if (gmailConfigured()) {
         // Auto-read the OTP from Gmail — no manual intervention needed.
+        // Only accept emails received after we clicked Submit (3s clock skew),
+        // so a stale code from a previous application can never be typed in.
         console.log(`SECURITY_CODE_REQUIRED — reading OTP automatically from Gmail…`);
-        code = await pollForOtp(submittedAt - 30000, 360000); // look 30s back in case of clock skew
+        code = await pollForOtp(submitClickedAt - 3000, 360000);
       } else {
         // Fallback: manual drop-file (local dev or missing Gmail secrets).
         fs.mkdirSync(path.dirname(CODE_FILE), { recursive: true });

@@ -76,10 +76,15 @@ async function runLever() {
   const out = [];
   const indiaLever = Object.entries(indiaBoards.lever || {});
   const globalLever = (sourcesCfg.sources.lever?.boards || []).map((s) => [s, s]);
-  for (const [slug, name] of [...globalLever, ...indiaLever]) {
+  // India boards first (canonical display name), then any global-only boards.
+  // Dedupe by slug — the same board listed in both files must be fetched once.
+  const seenSlugs = new Set();
+  for (const [slug, name] of [...indiaLever, ...globalLever]) {
+    if (seenSlugs.has(slug)) continue;
+    seenSlugs.add(slug);
     const r = await safeRun(() => fetchLever(slug), `lever/${slug}`);
     for (const j of r.jobs) {
-      if (indiaBoards.lever?.[slug]) j.company = name;
+      if (indiaBoards.lever?.[slug] && !j.company) j.company = name;
       j.source = 'lever'; j.ats = j.ats || 'lever';
       if (titlePasses(j.role_title)) out.push(j);
     }

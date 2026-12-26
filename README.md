@@ -226,10 +226,12 @@ Set `DB_PATH` and `UPLOADS_DIR` to a mounted volume when deploying.
 ## Autonomous Daily Job Agent
 
 The repo also includes an autonomous daily job-search and application agent
-(see `IMPLEMENTATION_PLAN.md` for the full design). It discovers roles from
-multiple public ATS/job-board APIs, evaluates each against your verified
-resume, and applies to up to 5 India + 5 international jobs per day (max 10
-total), never re-applying to the same job.
+(see `IMPLEMENTATION_PLAN.md` for the original design; the code is now in
+**India-only mode**). It discovers roles from public ATS job-board APIs,
+evaluates each against your verified profile (rule-based + DeepSeek), and
+applies to up to **5 India roles per day** (score >= 60), never re-applying to
+the same job. International applications are disabled (`MAX_INTL = 0`) and
+international job-board sources are switched off in `config/sources.json`.
 
 ### Setup (one time, local)
 
@@ -242,22 +244,34 @@ details, then place your original resume at `uploads/resume.pdf`. Set
 `DEEPSEEK_API_KEY` in `.env` for LLM-based evaluation (optional; rule-based
 matching works without it).
 
-For scheduled runs on GitHub Actions, add these secrets to your repository:
-`DEEPSEEK_API_KEY`, `PROFILE_JSON` (base64), `RESUME_BASE64` (base64 of your
-resume PDF), and optionally `DATABASE_URL` (Supabase/Neon PostgreSQL —
-recommended because CI runners are ephemeral and SQLite history would be lost).
+For scheduled runs on GitHub Actions, configure these repository secrets:
+- `PROFILE_JSON` — base64 of `private/profile.json`
+- `DEEPSEEK_API_KEY` — DeepSeek API key
+- `DATABASE_URL` — Supabase/Neon PostgreSQL URL (**required for live runs**;
+  CI runners are ephemeral and without it dedup/daily-cap history is lost)
+- `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN` — optional;
+  auto-read Greenhouse email-verification codes
+- `GREENHOUSE_OTP_EMAIL` — optional, the inbox Greenhouse sends codes to (logging only)
+
+The resume is fetched from the `private-assets` branch (`uploads/resume.pdf`),
+not from a secret. Live submission also requires the repository variable
+`ENABLE_LIVE_APPLY=true` plus manually dispatching the workflow with
+`dry_run=false`; scheduled runs are always dry-run.
 
 ### Running
 
 ```bash
-# Dry run: discover, evaluate, rank, tailor resumes — but do NOT submit
+# Dry run: discover, evaluate, rank, fill forms — but do NOT submit
 npm run daily -- --dry-run
 
-# Live: submit up to 5 India + 5 international applications (max 10/day)
+# Live: submit up to 5 India applications (international disabled)
 npm run daily
 
 # Generate a report from persisted history
 npm run report
+
+# India-only rule-based match list (no LLM, no submissions)
+node scripts/find-india-roles.js
 ```
 
 ### Safety properties
@@ -265,11 +279,12 @@ npm run report
 - **Fail-closed**: never submit without a confirmed submission signal from the
   ATS. Uncertain outcomes become "Needs Review" and block re-apply.
 - **No guessing**: work authorization, sponsorship, legal declarations, and
-  demographic questions are never auto-answered.
+  demographic questions are never auto-answered (gender/race only come from
+  explicit verified profile fields when set).
 - **No double-applies**: dedup on canonical URL + (company, role) with UNIQUE
-  indexes; enforced server-side.
-- **Daily caps**: 5 India + 5 international + 10 total successful applications
-  per day, enforced server-side.
+  indexes; submission fence (`submitted_at`) is set before the submit click.
+- **Daily caps**: up to 5 India applications per day; failed/needs-review
+  attempts count toward the cap and are not retried by a later run.
 - **No secrets committed**: API keys, credentials, resume, profile, and browser
   sessions live in gitignored `private/`, `uploads/`, `.env`.
 

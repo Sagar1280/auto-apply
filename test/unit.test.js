@@ -1,6 +1,6 @@
 // Unit tests for the new autonomous-agent modules:
 //   job matching, location classification, duplicate detection, application
-//   tracking. These run against the local SQLite store (no network, no API key).
+//   tracking. These run against a throwaway SQLite DB (no network, no API key).
 
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
@@ -8,15 +8,18 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+// Point the store at a throwaway file BEFORE requiring it: server/lib/store.js
+// reads DB_PATH when it is first loaded. Setting DB_PATH inside before() was
+// too late — every `npm test` run was inserting test profiles/applications
+// into the real local DB (server/data/auto_apply.db).
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-apply-unit-'));
+process.env.DB_PATH = path.join(tmpDir, 'unit.db');
+
 const { evaluate } = require('../scripts/lib/matcher');
 const { classifyLocation } = require('../scripts/lib/location');
 const store = require('../server/lib/store');
 
-let tmpDir;
-
 before(async () => {
-  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-apply-unit-'));
-  process.env.DB_PATH = path.join(tmpDir, 'unit.db');
   await store.initSchema();
 });
 
